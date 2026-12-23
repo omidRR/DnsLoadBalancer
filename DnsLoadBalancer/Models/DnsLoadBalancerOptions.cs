@@ -7,6 +7,8 @@ public sealed class DomainConfig
 {
     public string Name { get; set; } = "";
     public string IpListFilePath { get; set; } = "";
+    public string? TlsCheckDomain { get; set; }
+    public string? WsCheckPath { get; set; }
 }
 
 public sealed class DnsLoadBalancerOptions
@@ -17,7 +19,9 @@ public sealed class DnsLoadBalancerOptions
 
 	public int TlsCheckIntervalSeconds { get; set; } = 26;
 
-	public int TlsTimeoutMs { get; set; } = 5000;
+	public int ConnectTimeoutMs { get; set; } = 3000;
+
+	public int TlsTimeoutMs { get; set; } = 10000;
 
 	public int UploadTestSizeKB { get; set; } = 500;
 
@@ -32,6 +36,8 @@ public sealed class DnsLoadBalancerOptions
 	public uint ResponseTtlSeconds { get; set; } = 60u;
 
 	public string TlsCheckDomain { get; set; } = "cloudflare.com";
+
+	public string WsCheckPath { get; set; } = "";
 
 	public bool ValidateTlsCertificate { get; set; }
 

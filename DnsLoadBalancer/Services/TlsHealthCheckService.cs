@@ -50,7 +50,7 @@ public sealed class TlsHealthCheckService : BackgroundService
             {
                 try
                 {
-                    _ipPool.AddDomain(dc.Name, dc.IpListFilePath);
+                    _ipPool.AddDomain(dc.Name, dc.IpListFilePath, dc.TlsCheckDomain, dc.WsCheckPath);
                     SetupFileWatcher(dc.Name, Path.GetFullPath(dc.IpListFilePath));
                 }
                 catch (Exception ex)
@@ -62,9 +62,12 @@ public sealed class TlsHealthCheckService : BackgroundService
             var sniMode = string.IsNullOrEmpty(_options.TlsCheckDomain)
                 ? "per-domain (own SNI)"
                 : _options.TlsCheckDomain;
+            var wsMode = string.IsNullOrEmpty(_options.WsCheckPath)
+                ? "off"
+                : _options.WsCheckPath;
             _logger.LogInformation(
-                "TLS Health Checker started | SNI: {SniMode} | Interval: {Sec}s | Timeout: {Ms}ms | Domains: {Count}",
-                sniMode, _options.TlsCheckIntervalSeconds, _options.TlsTimeoutMs, _options.Domains.Count);
+                "TLS Health Checker started | SNI: {SniMode} | WS: {WsMode} | Interval: {Sec}s | ConnectTimeout: {ConnMs}ms | Timeout: {Ms}ms | Domains: {Count}",
+                sniMode, wsMode, _options.TlsCheckIntervalSeconds, _options.ConnectTimeoutMs, _options.TlsTimeoutMs, _options.Domains.Count);
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -107,16 +110,22 @@ public sealed class TlsHealthCheckService : BackgroundService
                 allPools.Count, totalIps);
 
             var sw = Stopwatch.StartNew();
-            using var semaphore = new SemaphoreSlim(_options.MaxConcurrentChecks);
             var allTasks = new List<Task>();
 
             foreach (var pool in allPools)
             {
                 allTasks.Add(Task.Run(async () =>
                 {
+                    // Per-domain semaphore so dead IPs in one pool never stall another domain's scan
+                    using var semaphore = new SemaphoreSlim(Math.Max(1, _options.MaxConcurrentChecks));
                     int healthyCount = 0;
                     int targetCount = _options.MaxHealthyIpsTarget;
                     var poolTasks = new List<Task>();
+
+                    var checkDomain = !string.IsNullOrWhiteSpace(pool.TlsCheckDomainOverride)
+                        ? pool.TlsCheckDomainOverride!
+                        : (string.IsNullOrEmpty(_options.TlsCheckDomain) ? pool.Domain : _options.TlsCheckDomain);
+                    var wsCheckPath = pool.WsCheckPathOverride ?? _options.WsCheckPath;
 
                     foreach (var ipInfo in pool.GetAllIps())
                     {
@@ -139,13 +148,11 @@ public sealed class TlsHealthCheckService : BackgroundService
                         {
                             try
                             {
-                                var checkDomain = string.IsNullOrEmpty(_options.TlsCheckDomain)
-                                    ? pool.Domain
-                                    : _options.TlsCheckDomain;
-                                var (healthy, latencyMs) = await PerformTlsHandshakeAsync(
+                                var (healthy, latencyMs) = await PerformHealthCheckAsync(
                                     ipInfo.IpString, checkDomain, _options.TlsPort,
-                                    _options.TlsTimeoutMs, _options.ValidateTlsCertificate, ct,
-                                    _options.UploadTestSizeKB);
+                                    _options.ConnectTimeoutMs, _options.TlsTimeoutMs,
+                                    _options.ValidateTlsCertificate, ct,
+                                    _options.UploadTestSizeKB, wsCheckPath);
 
                                 pool.UpdateHealth(ipInfo.IpString, healthy, latencyMs);
 
@@ -208,14 +215,6 @@ public sealed class TlsHealthCheckService : BackgroundService
                 {
                     _logger.LogWarning("  ❌  [{Domain}] Could not resolve domain in public DNS (Not configured yet).", pool.Domain);
                 }
-
-                var healthyCount = pool.HealthyCount;
-                var allCount = pool.GetAllIps().Count;
-                _logger.LogInformation("[{Domain}] Healthy pool: {Healthy}/{Total} IPs", pool.Domain, healthyCount, allCount);
-
-                var topIps = pool.GetBestIps(3, _options.RoutingMode);
-                if (topIps.Count > 0)
-                    _logger.LogInformation("[{Domain}] Top IPs in queue: {Ips}", pool.Domain, string.Join(", ", topIps));
             }
 
             sw.Stop();
@@ -230,20 +229,76 @@ public sealed class TlsHealthCheckService : BackgroundService
         }
     }
 
-    private static async Task<(bool Healthy, long LatencyMs)> PerformTlsHandshakeAsync(
-        string ip, string checkDomain, int port, int timeoutMs, bool validateCert, CancellationToken ct,
-        int uploadSizeKB = 0)
+    private static async Task<(bool Healthy, long LatencyMs)> PerformHealthCheckAsync(
+        string ip, string checkDomain, int port, int connectTimeoutMs, int timeoutMs,
+        bool validateCert, CancellationToken ct, int uploadSizeKB = 0, string wsCheckPath = "")
     {
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
+            int effectiveConnectMs = connectTimeoutMs > 0 ? Math.Min(connectTimeoutMs, timeoutMs) : timeoutMs;
+
+            // Step 1: Optional real WebSocket Upgrade check (catches Cloudflare 503/403/404 on WS paths)
+            long wsLatencyMs = -1;
+            if (!string.IsNullOrWhiteSpace(wsCheckPath))
+            {
+                using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                wsCts.CancelAfter(effectiveConnectMs);
+
+                using var wsTcp = new TcpClient();
+                var wsSw = Stopwatch.StartNew();
+                await wsTcp.ConnectAsync(ip, port, wsCts.Token);
+
+                using var wsSsl = validateCert
+                    ? new SslStream(wsTcp.GetStream())
+                    : new SslStream(wsTcp.GetStream(), false, (_, _, _, _) => true);
+
+                await wsSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = checkDomain,
+                    EnabledSslProtocols = SslProtocols.None,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11]
+                }, wsCts.Token);
+
+                string path = wsCheckPath.StartsWith('/') ? wsCheckPath : "/" + wsCheckPath;
+                var wsReq =
+                    $"GET {path} HTTP/1.1\r\n" +
+                    $"Host: {checkDomain}\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Sec-WebSocket-Version: 13\r\n" +
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+                await wsSsl.WriteAsync(Encoding.ASCII.GetBytes(wsReq), wsCts.Token);
+                await wsSsl.FlushAsync(wsCts.Token);
+
+                var wsBuf = new byte[512];
+                int wsRead = await wsSsl.ReadAsync(wsBuf, wsCts.Token);
+                wsSw.Stop();
+
+                if (wsRead == 0) return (false, -1);
+
+                var wsResp = Encoding.ASCII.GetString(wsBuf, 0, Math.Min(wsRead, 64));
+                var wsParts = wsResp.Split(' ');
+                if (!(wsResp.StartsWith("HTTP/") && wsParts.Length >= 2 && wsParts[1] == "101"))
+                    return (false, -1);
+
+                wsLatencyMs = wsSw.ElapsedMilliseconds;
+                if (uploadSizeKB <= 0)
+                    return (true, wsLatencyMs);
+            }
+
+            // Step 2: TLS handshake + optional Upload throughput/DPI-blackhole test
+            using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            totalCts.CancelAfter(timeoutMs);
+
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
+            connectCts.CancelAfter(effectiveConnectMs);
 
             using var tcpClient = new TcpClient();
             tcpClient.SendBufferSize = 65536;
             var sw = Stopwatch.StartNew();
 
-            await tcpClient.ConnectAsync(ip, port, cts.Token);
+            await tcpClient.ConnectAsync(ip, port, connectCts.Token);
 
             using var sslStream = validateCert
                 ? new SslStream(tcpClient.GetStream())
@@ -252,8 +307,9 @@ public sealed class TlsHealthCheckService : BackgroundService
             await sslStream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = checkDomain,
-                EnabledSslProtocols = SslProtocols.None
-            }, cts.Token);
+                EnabledSslProtocols = SslProtocols.None,
+                ApplicationProtocols = [SslApplicationProtocol.Http11]
+            }, connectCts.Token);
 
             if (uploadSizeKB > 0)
             {
@@ -263,7 +319,7 @@ public sealed class TlsHealthCheckService : BackgroundService
 
                 var header = $"POST /cdn-cgi/trace HTTP/1.1\r\nHost: {checkDomain}\r\nContent-Type: application/octet-stream\r\nContent-Length: {totalBytes}\r\nConnection: close\r\n\r\n";
                 var headerBytes = Encoding.ASCII.GetBytes(header);
-                await sslStream.WriteAsync(headerBytes, cts.Token);
+                await sslStream.WriteAsync(headerBytes, totalCts.Token);
 
                 var uploadSw = Stopwatch.StartNew();
                 int chunkSize = 16384;
@@ -271,13 +327,13 @@ public sealed class TlsHealthCheckService : BackgroundService
                 while (sent < totalBytes)
                 {
                     int remaining = Math.Min(chunkSize, totalBytes - sent);
-                    await sslStream.WriteAsync(bodyData.AsMemory(sent, remaining), cts.Token);
+                    await sslStream.WriteAsync(bodyData.AsMemory(sent, remaining), totalCts.Token);
                     sent += remaining;
                 }
-                await sslStream.FlushAsync(cts.Token);
+                await sslStream.FlushAsync(totalCts.Token);
 
                 var buffer = new byte[1024];
-                int bytesRead = await sslStream.ReadAsync(buffer, cts.Token);
+                int bytesRead = await sslStream.ReadAsync(buffer, totalCts.Token);
                 uploadSw.Stop();
                 sw.Stop();
 
@@ -296,7 +352,7 @@ public sealed class TlsHealthCheckService : BackgroundService
             else
             {
                 sw.Stop();
-                return (true, sw.ElapsedMilliseconds);
+                return (true, wsLatencyMs >= 0 ? wsLatencyMs : sw.ElapsedMilliseconds);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -319,10 +375,11 @@ public sealed class TlsHealthCheckService : BackgroundService
 
             var watcher = new FileSystemWatcher(directory, fileName)
             {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName | NotifyFilters.CreationTime,
                 EnableRaisingEvents = true
             };
-            watcher.Changed += (_, _) =>
+
+            void OnFileUpdated()
             {
                 try
                 {
@@ -334,7 +391,11 @@ public sealed class TlsHealthCheckService : BackgroundService
                 {
                     _logger.LogError(ex, "[{Domain}] Failed to reload IP list after file change.", domain);
                 }
-            };
+            }
+
+            watcher.Changed += (_, _) => OnFileUpdated();
+            watcher.Created += (_, _) => OnFileUpdated();
+            watcher.Renamed += (_, _) => OnFileUpdated();
             _watchers.Add(watcher);
         }
         catch (Exception ex)

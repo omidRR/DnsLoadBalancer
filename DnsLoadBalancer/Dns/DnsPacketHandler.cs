@@ -9,6 +9,7 @@ namespace DnsLoadBalancer.Dns;
 /// </summary>
 public readonly record struct DnsQuery(
     ushort Id,
+    ushort Flags,
     string Name,
     ushort Type,
     ushort Class,
@@ -20,8 +21,9 @@ public readonly record struct DnsQuery(
 /// </summary>
 public static class DnsPacketHandler
 {
-    // Standard response: QR=1, Opcode=0, AA=0, TC=0, RD=1, RA=1, RCODE=0
-    private const ushort StandardResponseFlags = 0x8180;
+    // Authoritative response: QR=1, Opcode=0, AA=1, TC=0, RA=0, RCODE=0 (RD copied from query)
+    private static ushort BuildResponseFlags(ushort queryFlags) =>
+        (ushort)(0x8400 | (queryFlags & 0x0100));
 
     /// <summary>
     /// Parses a raw DNS query packet and extracts the first question.
@@ -37,6 +39,7 @@ public static class DnsPacketHandler
             var span = data.AsSpan(0, length);
 
             ushort id = BinaryPrimitives.ReadUInt16BigEndian(span);
+            ushort flags = BinaryPrimitives.ReadUInt16BigEndian(span[2..]);
             ushort qdCount = BinaryPrimitives.ReadUInt16BigEndian(span[4..]);
 
             if (qdCount == 0)
@@ -55,7 +58,7 @@ public static class DnsPacketHandler
             byte[] rawQuestion = new byte[questionEnd - 12];
             Buffer.BlockCopy(data, 12, rawQuestion, 0, rawQuestion.Length);
 
-            return new DnsQuery(id, name, qType, qClass, rawQuestion);
+            return new DnsQuery(id, flags, name, qType, qClass, rawQuestion);
         }
         catch
         {
@@ -80,7 +83,7 @@ public static class DnsPacketHandler
             // Header
             BinaryPrimitives.WriteUInt16BigEndian(span[offset..], query.Id);
             offset += 2;
-            BinaryPrimitives.WriteUInt16BigEndian(span[offset..], StandardResponseFlags);
+            BinaryPrimitives.WriteUInt16BigEndian(span[offset..], BuildResponseFlags(query.Flags));
             offset += 2;
             BinaryPrimitives.WriteUInt16BigEndian(span[offset..], 1); // QDCOUNT
             offset += 2;
@@ -133,7 +136,7 @@ public static class DnsPacketHandler
             var span = response.AsSpan();
 
             BinaryPrimitives.WriteUInt16BigEndian(span, query.Id);
-            BinaryPrimitives.WriteUInt16BigEndian(span[2..], StandardResponseFlags);
+            BinaryPrimitives.WriteUInt16BigEndian(span[2..], BuildResponseFlags(query.Flags));
             BinaryPrimitives.WriteUInt16BigEndian(span[4..], 1); // QDCOUNT
 
             Buffer.BlockCopy(query.RawQuestionSection, 0, response, 12, query.RawQuestionSection.Length);
@@ -147,7 +150,7 @@ public static class DnsPacketHandler
             try
             {
                 BinaryPrimitives.WriteUInt16BigEndian(fallback, query.Id);
-                BinaryPrimitives.WriteUInt16BigEndian(fallback.AsSpan(2), StandardResponseFlags);
+                BinaryPrimitives.WriteUInt16BigEndian(fallback.AsSpan(2), BuildResponseFlags(query.Flags));
             }
             catch { }
             return fallback;

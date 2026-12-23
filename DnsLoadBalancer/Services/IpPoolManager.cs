@@ -32,13 +32,17 @@ public sealed class DomainPool
 
     public string Domain { get; }
     public string IpFilePath { get; }
+    public string? TlsCheckDomainOverride { get; }
+    public string? WsCheckPathOverride { get; }
     public int HealthyCount => _healthyIps.Count;
     public int TotalCount { get { lock (_lock) return _allIps.Count; } }
 
-    public DomainPool(string domain, string ipFilePath)
+    public DomainPool(string domain, string ipFilePath, string? tlsCheckDomainOverride = null, string? wsCheckPathOverride = null)
     {
         Domain = domain;
         IpFilePath = ipFilePath;
+        TlsCheckDomainOverride = tlsCheckDomainOverride;
+        WsCheckPathOverride = wsCheckPathOverride;
     }
 
     /// <summary>
@@ -59,7 +63,8 @@ public sealed class DomainPool
             foreach (var line in File.ReadAllLines(fullPath))
             {
                 var trimmed = line.Trim();
-                if (string.IsNullOrEmpty(trimmed)) continue;
+                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#') || trimmed.StartsWith("//"))
+                    continue;
                 expandedIps.AddRange(ExpandIpRange(trimmed));
             }
 
@@ -67,16 +72,34 @@ public sealed class DomainPool
 
             lock (_lock)
             {
+                // Preserve existing health info for IPs that remain after reload
+                var previousByIp = _allIps.ToDictionary(x => x.IpString);
                 _allIps.Clear();
                 int index = 0;
                 foreach (var line in uniqueIps)
                 {
-                    _allIps.Add(new ServerIpInfo
+                    if (previousByIp.TryGetValue(line, out var prev))
                     {
-                        Address = IPAddress.Parse(line),
-                        IpString = line,
-                        OriginalIndex = index++
-                    });
+                        _allIps.Add(new ServerIpInfo
+                        {
+                            Address = prev.Address,
+                            IpString = prev.IpString,
+                            OriginalIndex = index++,
+                            IsHealthy = prev.IsHealthy,
+                            LatencyMs = prev.LatencyMs,
+                            ConsecutiveFailures = prev.ConsecutiveFailures,
+                            LastCheckUtc = prev.LastCheckUtc
+                        });
+                    }
+                    else
+                    {
+                        _allIps.Add(new ServerIpInfo
+                        {
+                            Address = IPAddress.Parse(line),
+                            IpString = line,
+                            OriginalIndex = index++
+                        });
+                    }
                 }
             }
 
@@ -252,11 +275,11 @@ public sealed class IpPoolManager
     }
 
     /// <summary>Registers a new domain pool and loads its IP list.</summary>
-    public DomainPool AddDomain(string domain, string ipFilePath)
+    public DomainPool AddDomain(string domain, string ipFilePath, string? tlsCheckDomainOverride = null, string? wsCheckPathOverride = null)
     {
         try
         {
-            var pool = new DomainPool(domain, ipFilePath);
+            var pool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride);
             pool.LoadFromFile(_logger);
             _pools[domain] = pool;
             _logger.LogInformation("Domain pool registered: {Domain} ({Count} IPs)", domain, pool.TotalCount);
@@ -265,7 +288,7 @@ public sealed class IpPoolManager
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to add domain pool: {Domain}", domain);
-            var emptyPool = new DomainPool(domain, ipFilePath);
+            var emptyPool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride);
             _pools[domain] = emptyPool;
             return emptyPool;
         }
