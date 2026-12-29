@@ -131,9 +131,7 @@ public sealed class TlsHealthCheckService : BackgroundService
                 StringComparer.OrdinalIgnoreCase);
 
             int auto5xxThreshold = _options.AutoBlock5xxThreshold;
-            // Shared per-cycle dynamic quarantine for degraded PoPs (e.g. EVN returning 503 storms)
-            var pop5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var autoBlockedPops = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            var allAutoBlockedPops = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var pool in allPools)
             {
@@ -148,7 +146,9 @@ public sealed class TlsHealthCheckService : BackgroundService
                     int targetCount = _options.MaxHealthyIpsTarget;
                     var poolTasks = new List<Task>();
 
-                    // Per-pool /24 subnet 5xx tracker & grouped failure counters
+                    // Per-pool PoP & /24 subnet 5xx tracker (never cross-contaminates across domains)
+                    var pop5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    var autoBlockedPops = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
                     var subnet5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
                     var autoBlockedSubnets = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
                     var failReasons = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
@@ -163,21 +163,23 @@ public sealed class TlsHealthCheckService : BackgroundService
                         ? pool.WsCheckDomainOverride!.Trim()
                         : (!string.IsNullOrWhiteSpace(_options.WsCheckDomain) ? _options.WsCheckDomain.Trim() : stage1Domain);
 
-                    void PurgeQuarantinedPopOrSubnet(string? badPop, string? badSubnet)
+                    void PurgeQuarantinedPopOnly(string badPop)
                     {
+                        if (string.IsNullOrEmpty(badPop)) return;
                         foreach (var kv in passedInCycle)
                         {
-                            bool matchPop = !string.IsNullOrEmpty(badPop) && kv.Value.Pop.Equals(badPop, StringComparison.OrdinalIgnoreCase);
-                            bool matchSub = !string.IsNullOrEmpty(badSubnet) && kv.Value.Subnet.Equals(badSubnet, StringComparison.Ordinal);
-                            if (matchPop || matchSub)
+                            // Never purge IPs from other PoPs that merely share an anycast /24 subnet!
+                            // Also never purge if doing so would wipe out the entire pool.
+                            if (Volatile.Read(ref healthyCount) <= Math.Max(1, _options.MaxAnswerCount))
+                                return;
+
+                            if (kv.Value.Pop.Equals(badPop, StringComparison.OrdinalIgnoreCase) &&
+                                passedInCycle.TryRemove(kv.Key, out _))
                             {
-                                if (passedInCycle.TryRemove(kv.Key, out _))
-                                {
-                                    pool.UpdateHealth(kv.Key, false, long.MaxValue, kv.Value.Pop);
-                                    Interlocked.Decrement(ref healthyCount);
-                                    Interlocked.Increment(ref failedCount);
-                                    failReasons.AddOrUpdate($"Purged ({kv.Value.Pop})", 1, (_, c) => c + 1);
-                                }
+                                pool.UpdateHealth(kv.Key, false, long.MaxValue, kv.Value.Pop);
+                                Interlocked.Decrement(ref healthyCount);
+                                Interlocked.Increment(ref failedCount);
+                                failReasons.AddOrUpdate($"Purged ({kv.Value.Pop})", 1, (_, c) => c + 1);
                             }
                         }
                     }
@@ -232,10 +234,11 @@ public sealed class TlsHealthCheckService : BackgroundService
                                         int popErrs = pop5xxCounts.AddOrUpdate(outcome.Pop, 1, (_, c) => c + 1);
                                         if (popErrs >= auto5xxThreshold && autoBlockedPops.TryAdd(outcome.Pop, 1))
                                         {
+                                            allAutoBlockedPops.TryAdd(outcome.Pop, 1);
                                             _logger.LogWarning(
-                                                "[CircuitBreaker] PoP={Pop} hit {Count}x HTTP 5xx -> auto-quarantined for this cycle!",
-                                                outcome.Pop, popErrs);
-                                            PurgeQuarantinedPopOrSubnet(outcome.Pop, null);
+                                                "[CircuitBreaker] [{Domain}] PoP={Pop} hit {Count}x HTTP 5xx -> auto-quarantined for this cycle!",
+                                                pool.Domain, outcome.Pop, popErrs);
+                                            PurgeQuarantinedPopOnly(outcome.Pop);
                                         }
                                     }
 
@@ -245,13 +248,11 @@ public sealed class TlsHealthCheckService : BackgroundService
                                         _logger.LogWarning(
                                             "[CircuitBreaker] [{Domain}] Subnet {Subnet}.0/24 hit {Count}x HTTP 5xx -> skipping rest of subnet!",
                                             pool.Domain, subnet24, subErrs);
-                                        PurgeQuarantinedPopOrSubnet(null, subnet24);
                                     }
                                 }
 
-                                bool quarantinedAfterCheck = auto5xxThreshold > 0 && (
-                                    (!string.IsNullOrEmpty(outcome.Pop) && autoBlockedPops.ContainsKey(outcome.Pop)) ||
-                                    autoBlockedSubnets.ContainsKey(subnet24));
+                                bool quarantinedAfterCheck = auto5xxThreshold > 0 &&
+                                    !string.IsNullOrEmpty(outcome.Pop) && autoBlockedPops.ContainsKey(outcome.Pop);
 
                                 if (outcome.Healthy && !quarantinedAfterCheck)
                                 {
@@ -307,7 +308,7 @@ public sealed class TlsHealthCheckService : BackgroundService
                     if (auto5xxThreshold > 0 && !autoBlockedPops.IsEmpty)
                     {
                         foreach (var badPop in autoBlockedPops.Keys)
-                            PurgeQuarantinedPopOrSubnet(badPop, null);
+                            PurgeQuarantinedPopOnly(badPop);
                     }
 
                     pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
@@ -382,7 +383,7 @@ public sealed class TlsHealthCheckService : BackgroundService
 
             sw.Stop();
             int totalHealthy = allPools.Sum(p => p.HealthyCount);
-            string breakerNote = autoBlockedPops.IsEmpty ? "" : $" | AutoBlockedPoPs=[{string.Join(",", autoBlockedPops.Keys)}]";
+            string breakerNote = allAutoBlockedPops.IsEmpty ? "" : $" | AutoBlockedPoPs=[{string.Join(",", allAutoBlockedPops.Keys)}]";
             _logger.LogInformation("========== Cycle Done in {Sec:F1}s | Total Healthy: {Healthy}/{Total}{Breaker} ==========",
                 sw.ElapsedMilliseconds / 1000.0, totalHealthy, totalIps, breakerNote);
         }

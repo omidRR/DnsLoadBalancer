@@ -206,8 +206,10 @@ public sealed class DomainPool
     public long TakeQueryCount() => Interlocked.Exchange(ref _queriesSinceLastSummary, 0);
     public void IncrementQueryCount() => Interlocked.Increment(ref _queriesSinceLastSummary);
 
+    private int _consecutiveEmptyCycles;
+
     /// <summary>Rebuilds the healthy IP list based on the selected routing mode.</summary>
-    public void RefreshHealthyList(ILogger logger, string routingMode, bool logSummary = true)
+    public void RefreshHealthyList(ILogger logger, string routingMode, bool logSummary = true, int maxStaleCycles = 3)
     {
         try
         {
@@ -224,6 +226,25 @@ public sealed class DomainPool
                 {
                     snapshot = query.OrderBy(x => x.LatencyMs).ToList();
                 }
+            }
+
+            if (snapshot.Count == 0 && _healthyIps.Count > 0)
+            {
+                int emptyCount = Interlocked.Increment(ref _consecutiveEmptyCycles);
+                if (maxStaleCycles <= 0 || emptyCount <= maxStaleCycles)
+                {
+                    logger.LogWarning(
+                        "[{Domain}] Cycle found 0 healthy IPs (streak {Streak}/{Max}) — keeping {PrevCount} last-known-good IPs to prevent DNS outage!",
+                        Domain, emptyCount, maxStaleCycles, _healthyIps.Count);
+                    return;
+                }
+                logger.LogWarning(
+                    "[{Domain}] Pool had 0 healthy IPs for {Streak} consecutive cycles — clearing stale pool.",
+                    Domain, emptyCount);
+            }
+            else if (snapshot.Count > 0)
+            {
+                Interlocked.Exchange(ref _consecutiveEmptyCycles, 0);
             }
 
             _healthyIps = snapshot;

@@ -69,8 +69,8 @@ public sealed class DnsLoadBalancerOptions
     /// <summary>Optional Cloudflare PoP whitelist (empty = allow all except BlockedPops).</summary>
     public List<string> AllowedPops { get; set; } = new();
 
-    /// <summary>Auto-quarantine a PoP or /24 subnet for the rest of the cycle after this many HTTP 5xx failures (0 = disabled, default 5).</summary>
-    public int AutoBlock5xxThreshold { get; set; } = 5;
+    /// <summary>Auto-quarantine a PoP or /24 subnet for the rest of the cycle after this many HTTP 5xx failures (0 = disabled by default to avoid wiping pools on transient 503s).</summary>
+    public int AutoBlock5xxThreshold { get; set; } = 0;
 
     /// <summary>If false (default), health check failures/passes are grouped into one clean summary block per domain instead of spamming one line per IP.</summary>
     public bool VerboseHealthLogs { get; set; } = false;
