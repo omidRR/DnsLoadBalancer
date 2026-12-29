@@ -48,8 +48,8 @@ public sealed class DnsLoadBalancerOptions
     /// <summary>Number of consecutive WebSocket probes per candidate IP to catch intermittent 503/drops.</summary>
     public int WsCheckRepeatCount { get; set; } = 3;
 
-    /// <summary>Maximum allowed failed WS probes out of WsCheckRepeatCount (0 = strict, all must return 101).</summary>
-    public int WsMaxAllowedFailures { get; set; } = 0;
+    /// <summary>Maximum allowed failed WS probes out of WsCheckRepeatCount (1 = tolerate 1 transient 503/drop out of 3; 0 = strict, all must return 101).</summary>
+    public int WsMaxAllowedFailures { get; set; } = 1;
 
     /// <summary>Maximum allowed latency in milliseconds (0 = no limit).</summary>
     public int MaxLatencyMs { get; set; } = 0;
