@@ -72,6 +72,9 @@ public sealed class DnsLoadBalancerOptions
     /// <summary>Auto-quarantine a PoP or /24 subnet for the rest of the cycle after this many HTTP 5xx failures (0 = disabled by default to avoid wiping pools on transient 503s).</summary>
     public int AutoBlock5xxThreshold { get; set; } = 0;
 
+    /// <summary>When true (default), keeps current healthy Active IPs pinned first, re-verifies Standby backups fresh every cycle, and only scans new candidates when Active/Standby need refills.</summary>
+    public bool StickyActiveIps { get; set; } = true;
+
     /// <summary>If false (default), health check failures/passes are grouped into one clean summary block per domain instead of spamming one line per IP.</summary>
     public bool VerboseHealthLogs { get; set; } = false;
 

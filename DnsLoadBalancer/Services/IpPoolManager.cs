@@ -207,6 +207,78 @@ public sealed class DomainPool
     public void IncrementQueryCount() => Interlocked.Increment(ref _queriesSinceLastSummary);
 
     private int _consecutiveEmptyCycles;
+    private int _scanCursor;
+
+    public int ScanCursor
+    {
+        get { lock (_lock) return _scanCursor; }
+        set { lock (_lock) _scanCursor = value; }
+    }
+
+    /// <summary>
+    /// Atomically commits a sticky cycle result: kept Active IPs stay pinned at the front,
+    /// followed by freshly verified Standby IPs, then newly discovered healthy IPs.
+    /// Retains last-known-good pool for up to maxStaleCycles if a cycle transiently finds 0 healthy IPs.
+    /// </summary>
+    public void CommitStickyHealthyList(
+        ILogger logger,
+        IReadOnlyList<string> orderedHealthyIps,
+        string routingMode,
+        int maxAnswerCount,
+        int maxStaleCycles = 3)
+    {
+        try
+        {
+            List<ServerIpInfo> snapshot;
+            lock (_lock)
+            {
+                var byIp = _allIps.ToDictionary(x => x.IpString);
+                snapshot = new List<ServerIpInfo>(orderedHealthyIps.Count);
+                foreach (var ip in orderedHealthyIps)
+                {
+                    if (byIp.TryGetValue(ip, out var info) && info.IsHealthy)
+                        snapshot.Add(info);
+                }
+
+                // Deduplicate preserving sticky priority order
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                snapshot = snapshot.Where(x => seen.Add(x.IpString)).ToList();
+
+                // Optional latency sorting only for standby tail when LowestPing is requested
+                if (routingMode.Equals("LowestPing", StringComparison.OrdinalIgnoreCase) && snapshot.Count > maxAnswerCount)
+                {
+                    var active = snapshot.Take(maxAnswerCount);
+                    var standby = snapshot.Skip(maxAnswerCount).OrderBy(x => x.LatencyMs);
+                    snapshot = active.Concat(standby).ToList();
+                }
+            }
+
+            if (snapshot.Count == 0 && _healthyIps.Count > 0)
+            {
+                int emptyCount = Interlocked.Increment(ref _consecutiveEmptyCycles);
+                if (maxStaleCycles <= 0 || emptyCount <= maxStaleCycles)
+                {
+                    logger.LogWarning(
+                        "[{Domain}] Cycle found 0 healthy IPs (streak {Streak}/{Max}) — keeping {PrevCount} last-known-good IPs to prevent DNS outage!",
+                        Domain, emptyCount, maxStaleCycles, _healthyIps.Count);
+                    return;
+                }
+                logger.LogWarning(
+                    "[{Domain}] Pool had 0 healthy IPs for {Streak} consecutive cycles — clearing stale pool.",
+                    Domain, emptyCount);
+            }
+            else if (snapshot.Count > 0)
+            {
+                Interlocked.Exchange(ref _consecutiveEmptyCycles, 0);
+            }
+
+            _healthyIps = snapshot;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "[{Domain}] Failed to commit sticky healthy list", Domain);
+        }
+    }
 
     /// <summary>Rebuilds the healthy IP list based on the selected routing mode.</summary>
     public void RefreshHealthyList(ILogger logger, string routingMode, bool logSummary = true, int maxStaleCycles = 3)

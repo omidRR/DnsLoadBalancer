@@ -76,8 +76,8 @@ public sealed class TlsHealthCheckService : BackgroundService
                 : (_options.AllowedPops.Count > 0 ? $"allow=[{string.Join(",", _options.AllowedPops)}]" : "all");
 
             _logger.LogInformation(
-                "TLS Health Checker started | Stage1 SNI: {SniMode} | Stage2 WS: {WsMode} | PoPs: {Pops} | Auto5xxBreaker: {Breaker} | MaxLat: {MaxLat}ms | DL: {DlKB}KB | Interval: {Sec}s | Domains: {Count}",
-                sniMode, wsMode, popFilter, _options.AutoBlock5xxThreshold, _options.MaxLatencyMs, _options.DownloadTestSizeKB, _options.TlsCheckIntervalSeconds, _options.Domains.Count);
+                "TLS Health Checker started | Stage1 SNI: {SniMode} | Stage2 WS: {WsMode} | PoPs: {Pops} | Sticky: {Sticky} | Auto5xxBreaker: {Breaker} | MaxLat: {MaxLat}ms | DL: {DlKB}KB | Interval: {Sec}s | Domains: {Count}",
+                sniMode, wsMode, popFilter, _options.StickyActiveIps, _options.AutoBlock5xxThreshold, _options.MaxLatencyMs, _options.DownloadTestSizeKB, _options.TlsCheckIntervalSeconds, _options.Domains.Count);
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -152,7 +152,15 @@ public sealed class TlsHealthCheckService : BackgroundService
                     var subnet5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
                     var autoBlockedSubnets = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
                     var failReasons = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
-                    var passedInCycle = new ConcurrentDictionary<string, (string Pop, string Subnet)>(StringComparer.Ordinal);
+                    var passedInCycle = new ConcurrentDictionary<string, (string Pop, string Subnet, long LatencyMs)>(StringComparer.Ordinal);
+                    var evictedActive = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
+                    int activeTarget = Math.Max(1, _options.MaxAnswerCount);
+                    var previousHealthySnap = pool.GetHealthySnapshot();
+                    var prevActiveIps = previousHealthySnap.Take(activeTarget).Select(x => x.IpString).ToList();
+                    var prevActiveSet = new HashSet<string>(prevActiveIps, StringComparer.Ordinal);
+                    var prevStandbyIps = previousHealthySnap.Skip(activeTarget).Select(x => x.IpString).ToList();
+                    var prevStandbySet = new HashSet<string>(prevStandbyIps, StringComparer.Ordinal);
 
                     var stage1Domain = !string.IsNullOrWhiteSpace(pool.TlsCheckDomainOverride)
                         ? pool.TlsCheckDomainOverride!.Trim()
@@ -184,126 +192,191 @@ public sealed class TlsHealthCheckService : BackgroundService
                         }
                     }
 
-                    foreach (var ipInfo in pool.GetAllIps())
+                    async Task ProbeSingleIpAsync(string ipString, string subnet24)
                     {
-                        if (targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount)
+                        try
                         {
-                            pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
-                            continue;
-                        }
+                            Interlocked.Increment(ref testedCount);
+                            var outcome = await PerformTwoStageHealthCheckAsync(
+                                ipString,
+                                stage1Domain,
+                                wsCheckDomain,
+                                wsCheckPath,
+                                staticBlockedPops,
+                                autoBlockedPops,
+                                allowedPops,
+                                ct);
 
-                        string subnet24 = GetSubnet24(ipInfo.IpString);
-                        if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
-                        {
-                            pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
-                            Interlocked.Increment(ref skippedCount);
-                            continue;
-                        }
-
-                        await semaphore.WaitAsync(ct);
-
-                        if ((targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount) ||
-                            (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24)))
-                        {
-                            semaphore.Release();
-                            pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
-                            if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
-                                Interlocked.Increment(ref skippedCount);
-                            continue;
-                        }
-
-                        poolTasks.Add(Task.Run(async () =>
-                        {
-                            try
+                            if (outcome.Is5xxError && auto5xxThreshold > 0)
                             {
-                                Interlocked.Increment(ref testedCount);
-                                var outcome = await PerformTwoStageHealthCheckAsync(
-                                    ipInfo.IpString,
-                                    stage1Domain,
-                                    wsCheckDomain,
-                                    wsCheckPath,
-                                    staticBlockedPops,
-                                    autoBlockedPops,
-                                    allowedPops,
-                                    ct);
-
-                                if (outcome.Is5xxError && auto5xxThreshold > 0)
+                                if (!string.IsNullOrEmpty(outcome.Pop))
                                 {
-                                    if (!string.IsNullOrEmpty(outcome.Pop))
+                                    int popErrs = pop5xxCounts.AddOrUpdate(outcome.Pop, 1, (_, c) => c + 1);
+                                    if (popErrs >= auto5xxThreshold && autoBlockedPops.TryAdd(outcome.Pop, 1))
                                     {
-                                        int popErrs = pop5xxCounts.AddOrUpdate(outcome.Pop, 1, (_, c) => c + 1);
-                                        if (popErrs >= auto5xxThreshold && autoBlockedPops.TryAdd(outcome.Pop, 1))
-                                        {
-                                            allAutoBlockedPops.TryAdd(outcome.Pop, 1);
-                                            _logger.LogWarning(
-                                                "[CircuitBreaker] [{Domain}] PoP={Pop} hit {Count}x HTTP 5xx -> auto-quarantined for this cycle!",
-                                                pool.Domain, outcome.Pop, popErrs);
-                                            PurgeQuarantinedPopOnly(outcome.Pop);
-                                        }
-                                    }
-
-                                    int subErrs = subnet5xxCounts.AddOrUpdate(subnet24, 1, (_, c) => c + 1);
-                                    if (subErrs >= auto5xxThreshold && autoBlockedSubnets.TryAdd(subnet24, 1))
-                                    {
+                                        allAutoBlockedPops.TryAdd(outcome.Pop, 1);
                                         _logger.LogWarning(
-                                            "[CircuitBreaker] [{Domain}] Subnet {Subnet}.0/24 hit {Count}x HTTP 5xx -> skipping rest of subnet!",
-                                            pool.Domain, subnet24, subErrs);
+                                            "[CircuitBreaker] [{Domain}] PoP={Pop} hit {Count}x HTTP 5xx -> auto-quarantined for this cycle!",
+                                            pool.Domain, outcome.Pop, popErrs);
+                                        PurgeQuarantinedPopOnly(outcome.Pop);
                                     }
                                 }
 
-                                bool quarantinedAfterCheck = auto5xxThreshold > 0 &&
-                                    !string.IsNullOrEmpty(outcome.Pop) && autoBlockedPops.ContainsKey(outcome.Pop);
-
-                                if (outcome.Healthy && !quarantinedAfterCheck)
+                                int subErrs = subnet5xxCounts.AddOrUpdate(subnet24, 1, (_, c) => c + 1);
+                                if (subErrs >= auto5xxThreshold && autoBlockedSubnets.TryAdd(subnet24, 1))
                                 {
-                                    pool.UpdateHealth(ipInfo.IpString, true, outcome.LatencyMs, outcome.Pop);
-                                    passedInCycle[ipInfo.IpString] = (outcome.Pop, subnet24);
-                                    int nowHealthy = Interlocked.Increment(ref healthyCount);
-
-                                    if (verbose)
-                                    {
-                                        string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
-                                        _logger.LogInformation("  OK    [{Domain}] {Ip} ({Ms}ms{PopTag}) {Reason}",
-                                            pool.Domain, ipInfo.IpString, outcome.LatencyMs, popTag, outcome.Reason);
-                                    }
-
-                                    if (pool.HealthyCount == 0 && nowHealthy >= Math.Min(_options.MaxAnswerCount, Math.Max(1, targetCount)))
-                                    {
-                                        pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
-                                    }
-                                }
-                                else
-                                {
-                                    pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue, outcome.Pop);
-                                    Interlocked.Increment(ref failedCount);
-                                    string reason = quarantinedAfterCheck
-                                        ? $"Quarantined ({outcome.Pop})"
-                                        : NormalizeFailReason(outcome.Reason, outcome.Pop);
-                                    failReasons.AddOrUpdate(reason, 1, (_, c) => c + 1);
-
-                                    if (verbose)
-                                    {
-                                        string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
-                                        _logger.LogWarning("  FAIL  [{Domain}] {Ip}{PopTag} — {Reason}",
-                                            pool.Domain, ipInfo.IpString, popTag, outcome.Reason);
-                                    }
+                                    _logger.LogWarning(
+                                        "[CircuitBreaker] [{Domain}] Subnet {Subnet}.0/24 hit {Count}x HTTP 5xx -> skipping rest of subnet!",
+                                        pool.Domain, subnet24, subErrs);
                                 }
                             }
-                            catch (OperationCanceledException) { /* Shutdown */ }
-                            catch (Exception ex)
+
+                            bool quarantinedAfterCheck = auto5xxThreshold > 0 &&
+                                !string.IsNullOrEmpty(outcome.Pop) && autoBlockedPops.ContainsKey(outcome.Pop);
+
+                            if (outcome.Healthy && !quarantinedAfterCheck)
                             {
+                                pool.UpdateHealth(ipString, true, outcome.LatencyMs, outcome.Pop);
+                                passedInCycle[ipString] = (outcome.Pop, subnet24, outcome.LatencyMs);
+                                int nowHealthy = Interlocked.Increment(ref healthyCount);
+
+                                if (verbose)
+                                {
+                                    string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
+                                    _logger.LogInformation("  OK    [{Domain}] {Ip} ({Ms}ms{PopTag}) {Reason}",
+                                        pool.Domain, ipString, outcome.LatencyMs, popTag, outcome.Reason);
+                                }
+
+                                if (pool.HealthyCount == 0 && nowHealthy >= Math.Min(activeTarget, Math.Max(1, targetCount)))
+                                {
+                                    pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                                }
+                            }
+                            else
+                            {
+                                pool.UpdateHealth(ipString, false, long.MaxValue, outcome.Pop);
                                 Interlocked.Increment(ref failedCount);
-                                failReasons.AddOrUpdate($"Error ({ex.GetType().Name})", 1, (_, c) => c + 1);
-                                pool.UpdateHealth(ipInfo.IpString, false, -1);
+                                string reason = quarantinedAfterCheck
+                                    ? $"Quarantined ({outcome.Pop})"
+                                    : NormalizeFailReason(outcome.Reason, outcome.Pop);
+                                failReasons.AddOrUpdate(reason, 1, (_, c) => c + 1);
+
+                                if (prevActiveSet.Contains(ipString))
+                                    evictedActive[ipString] = reason;
+
+                                if (verbose)
+                                {
+                                    string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
+                                    _logger.LogWarning("  FAIL  [{Domain}] {Ip}{PopTag} — {Reason}",
+                                        pool.Domain, ipString, popTag, outcome.Reason);
+                                }
                             }
-                            finally
-                            {
-                                semaphore.Release();
-                            }
-                        }, ct));
+                        }
+                        catch (OperationCanceledException) { /* Shutdown */ }
+                        catch (Exception ex)
+                        {
+                            Interlocked.Increment(ref failedCount);
+                            failReasons.AddOrUpdate($"Error ({ex.GetType().Name})", 1, (_, c) => c + 1);
+                            pool.UpdateHealth(ipString, false, -1);
+                            if (prevActiveSet.Contains(ipString))
+                                evictedActive[ipString] = ex.GetType().Name;
+                        }
                     }
 
-                    await Task.WhenAll(poolTasks);
+                    // Build ordered scan plan:
+                    // Phase 1: Re-verify Active IPs first (sticky!)
+                    // Phase 2: Re-verify Standby IPs fresh so we never promote a dirty backup
+                    // Phase 3: Scan remaining candidates using rolling cursor ONLY if targetCount isn't filled yet
+                    var allPoolIps = pool.GetAllIps();
+                    var orderedNewCandidates = new List<ServerIpInfo>();
+                    if (allPoolIps.Count > 0)
+                    {
+                        int startIdx = _options.StickyActiveIps
+                            ? Math.Clamp(pool.ScanCursor, 0, Math.Max(0, allPoolIps.Count - 1))
+                            : 0;
+                        for (int offset = 0; offset < allPoolIps.Count; offset++)
+                        {
+                            var cand = allPoolIps[(startIdx + offset) % allPoolIps.Count];
+                            if (_options.StickyActiveIps &&
+                                (prevActiveSet.Contains(cand.IpString) || prevStandbySet.Contains(cand.IpString)))
+                                continue;
+                            orderedNewCandidates.Add(cand);
+                        }
+                    }
+
+                    var newWinners = new ConcurrentQueue<string>();
+
+                    // Run Phase 1 (Active) + Phase 2 (Standby) FIRST when sticky mode is enabled
+                    if (_options.StickyActiveIps && (prevActiveIps.Count > 0 || prevStandbyIps.Count > 0))
+                    {
+                        var pinnedToVerify = prevActiveIps.Concat(prevStandbyIps).Distinct(StringComparer.Ordinal).ToList();
+                        var pinnedTasks = new List<Task>(pinnedToVerify.Count);
+                        foreach (var ipStr in pinnedToVerify)
+                        {
+                            await semaphore.WaitAsync(ct);
+                            string s24 = GetSubnet24(ipStr);
+                            pinnedTasks.Add(Task.Run(async () =>
+                            {
+                                try { await ProbeSingleIpAsync(ipStr, s24); }
+                                finally { semaphore.Release(); }
+                            }, ct));
+                        }
+                        await Task.WhenAll(pinnedTasks);
+                    }
+
+                    // Phase 3: Only scan new candidates if we still need more healthy IPs to fill Active + Standby buffer
+                    int neededAfterPinned = targetCount > 0 ? Math.Max(0, targetCount - Volatile.Read(ref healthyCount)) : orderedNewCandidates.Count;
+                    int nextCursorOffset = 0;
+                    if (neededAfterPinned > 0)
+                    {
+                        foreach (var ipInfo in orderedNewCandidates)
+                        {
+                            if (targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount)
+                            {
+                                pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
+                                break;
+                            }
+
+                            nextCursorOffset++;
+                            string subnet24 = GetSubnet24(ipInfo.IpString);
+                            if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
+                            {
+                                pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
+                                Interlocked.Increment(ref skippedCount);
+                                continue;
+                            }
+
+                            await semaphore.WaitAsync(ct);
+
+                            if ((targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount) ||
+                                (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24)))
+                            {
+                                semaphore.Release();
+                                pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
+                                if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
+                                    Interlocked.Increment(ref skippedCount);
+                                continue;
+                            }
+
+                            poolTasks.Add(Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await ProbeSingleIpAsync(ipInfo.IpString, subnet24);
+                                    if (passedInCycle.ContainsKey(ipInfo.IpString))
+                                        newWinners.Enqueue(ipInfo.IpString);
+                                }
+                                finally { semaphore.Release(); }
+                            }, ct));
+                        }
+
+                        await Task.WhenAll(poolTasks);
+
+                        if (_options.StickyActiveIps && allPoolIps.Count > 0)
+                        {
+                            pool.ScanCursor = (pool.ScanCursor + nextCursorOffset) % allPoolIps.Count;
+                        }
+                    }
 
                     if (auto5xxThreshold > 0 && !autoBlockedPops.IsEmpty)
                     {
@@ -311,15 +384,44 @@ public sealed class TlsHealthCheckService : BackgroundService
                             PurgeQuarantinedPopOnly(badPop);
                     }
 
-                    pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                    if (_options.StickyActiveIps)
+                    {
+                        // Build deterministic sticky ordering:
+                        // 1) Kept Active IPs (in exact previous slot order — zero flap!)
+                        // 2) Freshly verified Standby IPs (in exact standby order)
+                        // 3) Newly discovered healthy IPs (ordered by file index or latency)
+                        var keptActive = prevActiveIps.Where(ip => passedInCycle.ContainsKey(ip)).ToList();
+                        var verifiedStandby = prevStandbyIps.Where(ip => passedInCycle.ContainsKey(ip)).ToList();
+                        var newList = newWinners
+                            .Distinct(StringComparer.Ordinal)
+                            .Where(ip => passedInCycle.ContainsKey(ip) && !prevActiveSet.Contains(ip) && !prevStandbySet.Contains(ip))
+                            .ToList();
+
+                        var orderedFinal = keptActive.Concat(verifiedStandby).Concat(newList).ToList();
+                        pool.CommitStickyHealthyList(_logger, orderedFinal, _options.RoutingMode, activeTarget);
+                    }
+                    else
+                    {
+                        pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                    }
+
                     poolSw.Stop();
 
                     // Build ONE clean grouped summary block for this domain
                     var healthySnap = pool.GetHealthySnapshot();
                     long qCount = pool.TakeQueryCount();
-                    var topQueue = healthySnap.Take(_options.MaxAnswerCount)
-                        .Select(x => string.IsNullOrEmpty(x.Pop) ? $"{x.IpString} ({x.LatencyMs}ms)" : $"{x.IpString} ({x.Pop}/{x.LatencyMs}ms)")
+                    var activeSnap = healthySnap.Take(activeTarget).ToList();
+                    int standbyCount = Math.Max(0, healthySnap.Count - activeSnap.Count);
+
+                    var topQueue = activeSnap
+                        .Select(x =>
+                        {
+                            string state = prevActiveSet.Contains(x.IpString) ? "kept" : (prevStandbySet.Contains(x.IpString) ? "promoted" : "new");
+                            string popPart = string.IsNullOrEmpty(x.Pop) ? $"{x.LatencyMs}ms" : $"{x.Pop}/{x.LatencyMs}ms";
+                            return _options.StickyActiveIps ? $"{x.IpString} ({popPart}, {state})" : $"{x.IpString} ({popPart})";
+                        })
                         .ToList();
+
                     var popBreakdown = healthySnap
                         .Where(x => !string.IsNullOrEmpty(x.Pop))
                         .GroupBy(x => x.Pop)
@@ -330,13 +432,18 @@ public sealed class TlsHealthCheckService : BackgroundService
                         .OrderByDescending(kv => kv.Value)
                         .Select(kv => $"{kv.Key}: {kv.Value}")
                         .ToList();
+                    var evictedSummary = evictedActive
+                        .Select(kv => $"{kv.Key} ({kv.Value})")
+                        .ToList();
 
                     var sb = new StringBuilder();
                     sb.AppendLine($"[{pool.Domain}] Scan Summary ({poolSw.ElapsedMilliseconds / 1000.0:F1}s)");
-                    sb.AppendLine($"  Healthy : {healthySnap.Count}/{pool.TotalCount} | Tested: {testedCount} | Failed: {failedCount}" +
+                    sb.AppendLine($"  Healthy : {healthySnap.Count}/{pool.TotalCount} (Standby: {standbyCount}) | Tested: {testedCount} | Failed: {failedCount}" +
                                   (skippedCount > 0 ? $" | Skipped(5xx): {skippedCount}" : "") +
                                   (qCount > 0 ? $" | DNS Queries: {qCount}" : ""));
-                    sb.AppendLine($"  Queue   : {(topQueue.Count > 0 ? string.Join(", ", topQueue) : "NONE")}");
+                    sb.AppendLine($"  Active  : {(topQueue.Count > 0 ? string.Join(", ", topQueue) : "NONE")}");
+                    if (evictedSummary.Count > 0)
+                        sb.AppendLine($"  Evicted : {string.Join(", ", evictedSummary)}");
                     if (popBreakdown.Count > 0)
                         sb.AppendLine($"  PoPs    : {string.Join(", ", popBreakdown)}");
                     if (failSummary.Count > 0)
