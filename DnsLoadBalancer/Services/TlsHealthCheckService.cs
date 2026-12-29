@@ -1,10 +1,9 @@
-﻿using System.Diagnostics;
-using System.Net;
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using DnsLoadBalancer.Models;
 using Microsoft.Extensions.Hosting;
@@ -20,6 +19,13 @@ public sealed class TlsHealthCheckService : BackgroundService
     private readonly ILogger<TlsHealthCheckService> _logger;
     private readonly List<FileSystemWatcher> _watchers = [];
     private string? _serverPublicIp;
+
+    private readonly record struct HealthCheckOutcome(
+        bool Healthy,
+        long LatencyMs,
+        string Pop,
+        string Reason,
+        bool Is5xxError = false);
 
     public TlsHealthCheckService(
         IpPoolManager ipPool,
@@ -37,8 +43,8 @@ public sealed class TlsHealthCheckService : BackgroundService
         {
             try
             {
-                using var http = new HttpClient();
-                _serverPublicIp = (await http.GetStringAsync("https://api.ipify.org")).Trim();
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                _serverPublicIp = (await http.GetStringAsync("https://api.ipify.org", stoppingToken)).Trim();
                 _logger.LogInformation("Server Public IP detected as: {Ip}", _serverPublicIp);
             }
             catch
@@ -50,7 +56,7 @@ public sealed class TlsHealthCheckService : BackgroundService
             {
                 try
                 {
-                    _ipPool.AddDomain(dc.Name, dc.IpListFilePath, dc.TlsCheckDomain, dc.WsCheckPath);
+                    _ipPool.AddDomain(dc.Name, dc.IpListFilePath, dc.TlsCheckDomain, dc.WsCheckPath, dc.WsCheckDomain);
                     SetupFileWatcher(dc.Name, Path.GetFullPath(dc.IpListFilePath));
                 }
                 catch (Exception ex)
@@ -64,10 +70,14 @@ public sealed class TlsHealthCheckService : BackgroundService
                 : _options.TlsCheckDomain;
             var wsMode = string.IsNullOrEmpty(_options.WsCheckPath)
                 ? "off"
-                : _options.WsCheckPath;
+                : $"{(string.IsNullOrEmpty(_options.WsCheckDomain) ? sniMode : _options.WsCheckDomain)}{_options.WsCheckPath} ({Math.Max(1, _options.WsCheckRepeatCount)}x, maxFail={Math.Max(0, _options.WsMaxAllowedFailures)})";
+            var popFilter = _options.BlockedPops.Count > 0
+                ? $"block=[{string.Join(",", _options.BlockedPops)}]"
+                : (_options.AllowedPops.Count > 0 ? $"allow=[{string.Join(",", _options.AllowedPops)}]" : "all");
+
             _logger.LogInformation(
-                "TLS Health Checker started | SNI: {SniMode} | WS: {WsMode} | Interval: {Sec}s | ConnectTimeout: {ConnMs}ms | Timeout: {Ms}ms | Domains: {Count}",
-                sniMode, wsMode, _options.TlsCheckIntervalSeconds, _options.ConnectTimeoutMs, _options.TlsTimeoutMs, _options.Domains.Count);
+                "TLS Health Checker started | Stage1 SNI: {SniMode} | Stage2 WS: {WsMode} | PoPs: {Pops} | Auto5xxBreaker: {Breaker} | MaxLat: {MaxLat}ms | DL: {DlKB}KB | Interval: {Sec}s | Domains: {Count}",
+                sniMode, wsMode, popFilter, _options.AutoBlock5xxThreshold, _options.MaxLatencyMs, _options.DownloadTestSizeKB, _options.TlsCheckIntervalSeconds, _options.Domains.Count);
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -106,26 +116,71 @@ public sealed class TlsHealthCheckService : BackgroundService
                 return;
             }
 
-            _logger.LogInformation("--- Health check cycle starting | {Domains} domains | {Total} IPs ---",
+            _logger.LogInformation("========== Health Check Cycle | {Domains} domains | {Total} IPs ==========",
                 allPools.Count, totalIps);
 
             var sw = Stopwatch.StartNew();
             var allTasks = new List<Task>();
+            bool verbose = _options.VerboseHealthLogs;
+
+            var staticBlockedPops = new HashSet<string>(
+                _options.BlockedPops.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+            var allowedPops = new HashSet<string>(
+                _options.AllowedPops.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+
+            int auto5xxThreshold = _options.AutoBlock5xxThreshold;
+            // Shared per-cycle dynamic quarantine for degraded PoPs (e.g. EVN returning 503 storms)
+            var pop5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var autoBlockedPops = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var pool in allPools)
             {
                 allTasks.Add(Task.Run(async () =>
                 {
-                    // Per-domain semaphore so dead IPs in one pool never stall another domain's scan
+                    var poolSw = Stopwatch.StartNew();
                     using var semaphore = new SemaphoreSlim(Math.Max(1, _options.MaxConcurrentChecks));
                     int healthyCount = 0;
+                    int testedCount = 0;
+                    int failedCount = 0;
+                    int skippedCount = 0;
                     int targetCount = _options.MaxHealthyIpsTarget;
                     var poolTasks = new List<Task>();
 
-                    var checkDomain = !string.IsNullOrWhiteSpace(pool.TlsCheckDomainOverride)
-                        ? pool.TlsCheckDomainOverride!
-                        : (string.IsNullOrEmpty(_options.TlsCheckDomain) ? pool.Domain : _options.TlsCheckDomain);
-                    var wsCheckPath = pool.WsCheckPathOverride ?? _options.WsCheckPath;
+                    // Per-pool /24 subnet 5xx tracker & grouped failure counters
+                    var subnet5xxCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+                    var autoBlockedSubnets = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                    var failReasons = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+                    var passedInCycle = new ConcurrentDictionary<string, (string Pop, string Subnet)>(StringComparer.Ordinal);
+
+                    var stage1Domain = !string.IsNullOrWhiteSpace(pool.TlsCheckDomainOverride)
+                        ? pool.TlsCheckDomainOverride!.Trim()
+                        : (string.IsNullOrEmpty(_options.TlsCheckDomain) ? pool.Domain : _options.TlsCheckDomain.Trim());
+
+                    var wsCheckPath = (pool.WsCheckPathOverride ?? _options.WsCheckPath ?? "").Trim();
+                    var wsCheckDomain = !string.IsNullOrWhiteSpace(pool.WsCheckDomainOverride)
+                        ? pool.WsCheckDomainOverride!.Trim()
+                        : (!string.IsNullOrWhiteSpace(_options.WsCheckDomain) ? _options.WsCheckDomain.Trim() : stage1Domain);
+
+                    void PurgeQuarantinedPopOrSubnet(string? badPop, string? badSubnet)
+                    {
+                        foreach (var kv in passedInCycle)
+                        {
+                            bool matchPop = !string.IsNullOrEmpty(badPop) && kv.Value.Pop.Equals(badPop, StringComparison.OrdinalIgnoreCase);
+                            bool matchSub = !string.IsNullOrEmpty(badSubnet) && kv.Value.Subnet.Equals(badSubnet, StringComparison.Ordinal);
+                            if (matchPop || matchSub)
+                            {
+                                if (passedInCycle.TryRemove(kv.Key, out _))
+                                {
+                                    pool.UpdateHealth(kv.Key, false, long.MaxValue, kv.Value.Pop);
+                                    Interlocked.Decrement(ref healthyCount);
+                                    Interlocked.Increment(ref failedCount);
+                                    failReasons.AddOrUpdate($"Purged ({kv.Value.Pop})", 1, (_, c) => c + 1);
+                                }
+                            }
+                        }
+                    }
 
                     foreach (var ipInfo in pool.GetAllIps())
                     {
@@ -135,12 +190,23 @@ public sealed class TlsHealthCheckService : BackgroundService
                             continue;
                         }
 
+                        string subnet24 = GetSubnet24(ipInfo.IpString);
+                        if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
+                        {
+                            pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
+                            Interlocked.Increment(ref skippedCount);
+                            continue;
+                        }
+
                         await semaphore.WaitAsync(ct);
 
-                        if (targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount)
+                        if ((targetCount > 0 && Volatile.Read(ref healthyCount) >= targetCount) ||
+                            (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24)))
                         {
                             semaphore.Release();
                             pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue);
+                            if (auto5xxThreshold > 0 && autoBlockedSubnets.ContainsKey(subnet24))
+                                Interlocked.Increment(ref skippedCount);
                             continue;
                         }
 
@@ -148,28 +214,85 @@ public sealed class TlsHealthCheckService : BackgroundService
                         {
                             try
                             {
-                                var (healthy, latencyMs) = await PerformHealthCheckAsync(
-                                    ipInfo.IpString, checkDomain, _options.TlsPort,
-                                    _options.ConnectTimeoutMs, _options.TlsTimeoutMs,
-                                    _options.ValidateTlsCertificate, ct,
-                                    _options.UploadTestSizeKB, wsCheckPath);
+                                Interlocked.Increment(ref testedCount);
+                                var outcome = await PerformTwoStageHealthCheckAsync(
+                                    ipInfo.IpString,
+                                    stage1Domain,
+                                    wsCheckDomain,
+                                    wsCheckPath,
+                                    staticBlockedPops,
+                                    autoBlockedPops,
+                                    allowedPops,
+                                    ct);
 
-                                pool.UpdateHealth(ipInfo.IpString, healthy, latencyMs);
-
-                                if (healthy)
+                                if (outcome.Is5xxError && auto5xxThreshold > 0)
                                 {
-                                    Interlocked.Increment(ref healthyCount);
-                                    _logger.LogInformation("  OK    [{Domain}] {Ip} ({Ms}ms)", pool.Domain, ipInfo.IpString, latencyMs);
+                                    if (!string.IsNullOrEmpty(outcome.Pop))
+                                    {
+                                        int popErrs = pop5xxCounts.AddOrUpdate(outcome.Pop, 1, (_, c) => c + 1);
+                                        if (popErrs >= auto5xxThreshold && autoBlockedPops.TryAdd(outcome.Pop, 1))
+                                        {
+                                            _logger.LogWarning(
+                                                "[CircuitBreaker] PoP={Pop} hit {Count}x HTTP 5xx -> auto-quarantined for this cycle!",
+                                                outcome.Pop, popErrs);
+                                            PurgeQuarantinedPopOrSubnet(outcome.Pop, null);
+                                        }
+                                    }
+
+                                    int subErrs = subnet5xxCounts.AddOrUpdate(subnet24, 1, (_, c) => c + 1);
+                                    if (subErrs >= auto5xxThreshold && autoBlockedSubnets.TryAdd(subnet24, 1))
+                                    {
+                                        _logger.LogWarning(
+                                            "[CircuitBreaker] [{Domain}] Subnet {Subnet}.0/24 hit {Count}x HTTP 5xx -> skipping rest of subnet!",
+                                            pool.Domain, subnet24, subErrs);
+                                        PurgeQuarantinedPopOrSubnet(null, subnet24);
+                                    }
+                                }
+
+                                bool quarantinedAfterCheck = auto5xxThreshold > 0 && (
+                                    (!string.IsNullOrEmpty(outcome.Pop) && autoBlockedPops.ContainsKey(outcome.Pop)) ||
+                                    autoBlockedSubnets.ContainsKey(subnet24));
+
+                                if (outcome.Healthy && !quarantinedAfterCheck)
+                                {
+                                    pool.UpdateHealth(ipInfo.IpString, true, outcome.LatencyMs, outcome.Pop);
+                                    passedInCycle[ipInfo.IpString] = (outcome.Pop, subnet24);
+                                    int nowHealthy = Interlocked.Increment(ref healthyCount);
+
+                                    if (verbose)
+                                    {
+                                        string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
+                                        _logger.LogInformation("  OK    [{Domain}] {Ip} ({Ms}ms{PopTag}) {Reason}",
+                                            pool.Domain, ipInfo.IpString, outcome.LatencyMs, popTag, outcome.Reason);
+                                    }
+
+                                    if (pool.HealthyCount == 0 && nowHealthy >= Math.Min(_options.MaxAnswerCount, Math.Max(1, targetCount)))
+                                    {
+                                        pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                                    }
                                 }
                                 else
                                 {
-                                    _logger.LogWarning("  FAIL  [{Domain}] {Ip}", pool.Domain, ipInfo.IpString);
+                                    pool.UpdateHealth(ipInfo.IpString, false, long.MaxValue, outcome.Pop);
+                                    Interlocked.Increment(ref failedCount);
+                                    string reason = quarantinedAfterCheck
+                                        ? $"Quarantined ({outcome.Pop})"
+                                        : NormalizeFailReason(outcome.Reason, outcome.Pop);
+                                    failReasons.AddOrUpdate(reason, 1, (_, c) => c + 1);
+
+                                    if (verbose)
+                                    {
+                                        string popTag = string.IsNullOrEmpty(outcome.Pop) ? "" : $" | PoP={outcome.Pop}";
+                                        _logger.LogWarning("  FAIL  [{Domain}] {Ip}{PopTag} — {Reason}",
+                                            pool.Domain, ipInfo.IpString, popTag, outcome.Reason);
+                                    }
                                 }
                             }
                             catch (OperationCanceledException) { /* Shutdown */ }
                             catch (Exception ex)
                             {
-                                _logger.LogError(ex, "  ERROR [{Domain}] {Ip}", pool.Domain, ipInfo.IpString);
+                                Interlocked.Increment(ref failedCount);
+                                failReasons.AddOrUpdate($"Error ({ex.GetType().Name})", 1, (_, c) => c + 1);
                                 pool.UpdateHealth(ipInfo.IpString, false, -1);
                             }
                             finally
@@ -178,7 +301,50 @@ public sealed class TlsHealthCheckService : BackgroundService
                             }
                         }, ct));
                     }
+
                     await Task.WhenAll(poolTasks);
+
+                    if (auto5xxThreshold > 0 && !autoBlockedPops.IsEmpty)
+                    {
+                        foreach (var badPop in autoBlockedPops.Keys)
+                            PurgeQuarantinedPopOrSubnet(badPop, null);
+                    }
+
+                    pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                    poolSw.Stop();
+
+                    // Build ONE clean grouped summary block for this domain
+                    var healthySnap = pool.GetHealthySnapshot();
+                    long qCount = pool.TakeQueryCount();
+                    var topQueue = healthySnap.Take(_options.MaxAnswerCount)
+                        .Select(x => string.IsNullOrEmpty(x.Pop) ? $"{x.IpString} ({x.LatencyMs}ms)" : $"{x.IpString} ({x.Pop}/{x.LatencyMs}ms)")
+                        .ToList();
+                    var popBreakdown = healthySnap
+                        .Where(x => !string.IsNullOrEmpty(x.Pop))
+                        .GroupBy(x => x.Pop)
+                        .OrderByDescending(g => g.Count())
+                        .Select(g => $"{g.Key}={g.Count()}")
+                        .ToList();
+                    var failSummary = failReasons
+                        .OrderByDescending(kv => kv.Value)
+                        .Select(kv => $"{kv.Key}: {kv.Value}")
+                        .ToList();
+
+                    var sb = new StringBuilder();
+                    sb.AppendLine($"[{pool.Domain}] Scan Summary ({poolSw.ElapsedMilliseconds / 1000.0:F1}s)");
+                    sb.AppendLine($"  Healthy : {healthySnap.Count}/{pool.TotalCount} | Tested: {testedCount} | Failed: {failedCount}" +
+                                  (skippedCount > 0 ? $" | Skipped(5xx): {skippedCount}" : "") +
+                                  (qCount > 0 ? $" | DNS Queries: {qCount}" : ""));
+                    sb.AppendLine($"  Queue   : {(topQueue.Count > 0 ? string.Join(", ", topQueue) : "NONE")}");
+                    if (popBreakdown.Count > 0)
+                        sb.AppendLine($"  PoPs    : {string.Join(", ", popBreakdown)}");
+                    if (failSummary.Count > 0)
+                        sb.Append($"  Failed  : {string.Join(" | ", failSummary)}");
+
+                    if (healthySnap.Count == 0)
+                        _logger.LogWarning("{Summary}", sb.ToString().TrimEnd());
+                    else
+                        _logger.LogInformation("{Summary}", sb.ToString().TrimEnd());
                 }, ct));
             }
 
@@ -186,12 +352,9 @@ public sealed class TlsHealthCheckService : BackgroundService
             catch (OperationCanceledException) { return; }
             catch { /* Individual task errors already logged */ }
 
-            // Refresh healthy lists for all pools
+            // Verify Domain DNS Status (compact 1-line check)
             foreach (var pool in allPools)
             {
-                pool.RefreshHealthyList(_logger, _options.RoutingMode);
-
-                // --- Verify Domain DNS Status ---
                 try
                 {
                     var hostEntry = await System.Net.Dns.GetHostEntryAsync(pool.Domain, ct);
@@ -203,24 +366,25 @@ public sealed class TlsHealthCheckService : BackgroundService
                     bool isCloudflareProxy = resolvedIps.Any(ip => ip.StartsWith("104.") || ip.StartsWith("172.6"));
 
                     if (isDelegatedToUs)
-                        _logger.LogInformation("  ✅  [{Domain}] Global DNS is correctly routing to our Load Balancer IPs.", pool.Domain);
+                        _logger.LogInformation("  [DNS Check] {Domain}: OK -> {Ips}", pool.Domain, string.Join(", ", resolvedIps));
                     else if (isCloudflareProxy)
-                        _logger.LogWarning("  ⚠️  [{Domain}] PROXY IS ON (Cloudflare CDN). Custom DNS will NOT work!", pool.Domain);
+                        _logger.LogWarning("  [DNS Check] {Domain}: WARN — Cloudflare Proxy is ON!", pool.Domain);
                     else if (isServerIp)
-                        _logger.LogWarning("  ⚠️  [{Domain}] Domain has an A record pointing to this Ubuntu server instead of NS delegation!", pool.Domain);
+                        _logger.LogWarning("  [DNS Check] {Domain}: WARN — A record points to server IP instead of NS!", pool.Domain);
                     else
-                        _logger.LogWarning("  ❌  [{Domain}] Domain is NOT delegated to this server yet. (Resolves to: {Ips})", pool.Domain, string.Join(", ", resolvedIps));
+                        _logger.LogWarning("  [DNS Check] {Domain}: WARN — Not delegated (Resolves to: {Ips})", pool.Domain, string.Join(", ", resolvedIps));
                 }
                 catch
                 {
-                    _logger.LogWarning("  ❌  [{Domain}] Could not resolve domain in public DNS (Not configured yet).", pool.Domain);
+                    _logger.LogWarning("  [DNS Check] {Domain}: WARN — Could not resolve in public DNS.", pool.Domain);
                 }
             }
 
             sw.Stop();
             int totalHealthy = allPools.Sum(p => p.HealthyCount);
-            _logger.LogInformation("--- Health check completed in {Ms}ms | {Healthy}/{Total} healthy ---",
-                sw.ElapsedMilliseconds, totalHealthy, totalIps);
+            string breakerNote = autoBlockedPops.IsEmpty ? "" : $" | AutoBlockedPoPs=[{string.Join(",", autoBlockedPops.Keys)}]";
+            _logger.LogInformation("========== Cycle Done in {Sec:F1}s | Total Healthy: {Healthy}/{Total}{Breaker} ==========",
+                sw.ElapsedMilliseconds / 1000.0, totalHealthy, totalIps, breakerNote);
         }
         catch (OperationCanceledException) { /* Normal shutdown */ }
         catch (Exception ex)
@@ -229,84 +393,50 @@ public sealed class TlsHealthCheckService : BackgroundService
         }
     }
 
-    private static async Task<(bool Healthy, long LatencyMs)> PerformHealthCheckAsync(
-        string ip, string checkDomain, int port, int connectTimeoutMs, int timeoutMs,
-        bool validateCert, CancellationToken ct, int uploadSizeKB = 0, string wsCheckPath = "")
+    private async Task<HealthCheckOutcome> PerformTwoStageHealthCheckAsync(
+        string ip,
+        string stage1Domain,
+        string wsCheckDomain,
+        string wsCheckPath,
+        HashSet<string> staticBlockedPops,
+        ConcurrentDictionary<string, byte> autoBlockedPops,
+        HashSet<string> allowedPops,
+        CancellationToken ct)
     {
+        int port = _options.TlsPort;
+        int timeoutMs = Math.Max(1000, _options.TlsTimeoutMs);
+        int effectiveConnectMs = _options.ConnectTimeoutMs > 0 ? Math.Min(_options.ConnectTimeoutMs, timeoutMs) : timeoutMs;
+        bool validateCert = _options.ValidateTlsCertificate;
+        int uploadSizeKB = _options.UploadTestSizeKB;
+        int maxLatencyMs = _options.MaxLatencyMs;
+
+        string detectedPop = "";
+        long stage1LatencyMs = -1;
+
+        // =========================================================================
+        // STAGE 1: Fast Pre-Filter (TCP + TLS + DPI Upload + PoP check on stage1Domain)
+        // =========================================================================
         try
         {
-            int effectiveConnectMs = connectTimeoutMs > 0 ? Math.Min(connectTimeoutMs, timeoutMs) : timeoutMs;
-
-            // Step 1: Optional real WebSocket Upgrade check (catches Cloudflare 503/403/404 on WS paths)
-            long wsLatencyMs = -1;
-            if (!string.IsNullOrWhiteSpace(wsCheckPath))
-            {
-                using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                wsCts.CancelAfter(effectiveConnectMs);
-
-                using var wsTcp = new TcpClient();
-                var wsSw = Stopwatch.StartNew();
-                await wsTcp.ConnectAsync(ip, port, wsCts.Token);
-
-                using var wsSsl = validateCert
-                    ? new SslStream(wsTcp.GetStream())
-                    : new SslStream(wsTcp.GetStream(), false, (_, _, _, _) => true);
-
-                await wsSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                {
-                    TargetHost = checkDomain,
-                    EnabledSslProtocols = SslProtocols.None,
-                    ApplicationProtocols = [SslApplicationProtocol.Http11]
-                }, wsCts.Token);
-
-                string path = wsCheckPath.StartsWith('/') ? wsCheckPath : "/" + wsCheckPath;
-                var wsReq =
-                    $"GET {path} HTTP/1.1\r\n" +
-                    $"Host: {checkDomain}\r\n" +
-                    "Connection: Upgrade\r\n" +
-                    "Upgrade: websocket\r\n" +
-                    "Sec-WebSocket-Version: 13\r\n" +
-                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-
-                await wsSsl.WriteAsync(Encoding.ASCII.GetBytes(wsReq), wsCts.Token);
-                await wsSsl.FlushAsync(wsCts.Token);
-
-                var wsBuf = new byte[512];
-                int wsRead = await wsSsl.ReadAsync(wsBuf, wsCts.Token);
-                wsSw.Stop();
-
-                if (wsRead == 0) return (false, -1);
-
-                var wsResp = Encoding.ASCII.GetString(wsBuf, 0, Math.Min(wsRead, 64));
-                var wsParts = wsResp.Split(' ');
-                if (!(wsResp.StartsWith("HTTP/") && wsParts.Length >= 2 && wsParts[1] == "101"))
-                    return (false, -1);
-
-                wsLatencyMs = wsSw.ElapsedMilliseconds;
-                if (uploadSizeKB <= 0)
-                    return (true, wsLatencyMs);
-            }
-
-            // Step 2: TLS handshake + optional Upload throughput/DPI-blackhole test
             using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             totalCts.CancelAfter(timeoutMs);
 
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
             connectCts.CancelAfter(effectiveConnectMs);
 
-            using var tcpClient = new TcpClient();
-            tcpClient.SendBufferSize = 65536;
+            using var tcpClient = new TcpClient { SendBufferSize = 65536 };
             var sw = Stopwatch.StartNew();
 
             await tcpClient.ConnectAsync(ip, port, connectCts.Token);
 
+            string sniHost = stage1Domain.TrimEnd('.');
             using var sslStream = validateCert
                 ? new SslStream(tcpClient.GetStream())
                 : new SslStream(tcpClient.GetStream(), false, (_, _, _, _) => true);
 
             await sslStream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
-                TargetHost = checkDomain,
+                TargetHost = sniHost,
                 EnabledSslProtocols = SslProtocols.None,
                 ApplicationProtocols = [SslApplicationProtocol.Http11]
             }, connectCts.Token);
@@ -317,12 +447,16 @@ public sealed class TlsHealthCheckService : BackgroundService
                 var bodyData = new byte[totalBytes];
                 Random.Shared.NextBytes(bodyData);
 
-                var header = $"POST /cdn-cgi/trace HTTP/1.1\r\nHost: {checkDomain}\r\nContent-Type: application/octet-stream\r\nContent-Length: {totalBytes}\r\nConnection: close\r\n\r\n";
-                var headerBytes = Encoding.ASCII.GetBytes(header);
-                await sslStream.WriteAsync(headerBytes, totalCts.Token);
+                var header =
+                    $"POST /cdn-cgi/trace HTTP/1.1\r\n" +
+                    $"Host: {stage1Domain}\r\n" +
+                    "Content-Type: application/octet-stream\r\n" +
+                    $"Content-Length: {totalBytes}\r\n" +
+                    "Connection: close\r\n\r\n";
+                await sslStream.WriteAsync(Encoding.ASCII.GetBytes(header), totalCts.Token);
 
                 var uploadSw = Stopwatch.StartNew();
-                int chunkSize = 16384;
+                const int chunkSize = 16384;
                 int sent = 0;
                 while (sent < totalBytes)
                 {
@@ -332,37 +466,372 @@ public sealed class TlsHealthCheckService : BackgroundService
                 }
                 await sslStream.FlushAsync(totalCts.Token);
 
-                var buffer = new byte[1024];
+                var buffer = new byte[2048];
                 int bytesRead = await sslStream.ReadAsync(buffer, totalCts.Token);
                 uploadSw.Stop();
                 sw.Stop();
 
-                if (bytesRead == 0) return (false, -1);
+                if (bytesRead == 0)
+                    return new HealthCheckOutcome(false, -1, "", "Stage1 upload EOF (possible DPI blackhole)");
 
-                var response = Encoding.ASCII.GetString(buffer, 0, Math.Min(bytesRead, 64));
-                if (response.StartsWith("HTTP/"))
-                {
-                    var parts = response.Split(' ');
-                    if (parts.Length >= 2 && int.TryParse(parts[1], out int statusCode) && statusCode >= 500)
-                        return (false, -1);
-                    return (true, uploadSw.ElapsedMilliseconds);
-                }
-                return (false, -1);
+                var respText = Encoding.ASCII.GetString(buffer, 0, bytesRead);
+                int statusCode = ParseHttpStatusCode(respText);
+                detectedPop = ParseCfRayPop(respText);
+
+                if (statusCode <= 0)
+                    return new HealthCheckOutcome(false, -1, detectedPop, "Stage1 invalid HTTP response");
+                if (statusCode >= 500)
+                    return new HealthCheckOutcome(false, -1, detectedPop, $"Stage1 HTTP {statusCode}", Is5xxError: true);
+
+                stage1LatencyMs = uploadSw.ElapsedMilliseconds;
             }
             else
             {
                 sw.Stop();
-                return (true, wsLatencyMs >= 0 ? wsLatencyMs : sw.ElapsedMilliseconds);
+                stage1LatencyMs = sw.ElapsedMilliseconds;
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return (false, -1);
+            return new HealthCheckOutcome(false, -1, "", $"Stage1 timeout ({timeoutMs}ms)");
         }
-        catch
+        catch (Exception ex)
         {
-            return (false, -1);
+            return new HealthCheckOutcome(false, -1, "", $"Stage1 error: {ex.GetType().Name}");
         }
+
+        if (!IsPopAllowed(detectedPop, staticBlockedPops, autoBlockedPops, allowedPops, out string popErr))
+            return new HealthCheckOutcome(false, -1, detectedPop, popErr);
+
+        // =========================================================================
+        // STAGE 2A: Optional Download Throttle Check
+        // =========================================================================
+        string dlDetail = "";
+        if (_options.DownloadTestSizeKB > 0)
+        {
+            var dlOutcome = await RunDownloadCheckAsync(
+                ip, port, _options.DownloadTestDomain, _options.DownloadTestSizeKB,
+                _options.MinDownloadSpeedKBps, effectiveConnectMs, timeoutMs, validateCert, ct);
+
+            if (!string.IsNullOrEmpty(dlOutcome.Pop)) detectedPop = dlOutcome.Pop;
+            if (!dlOutcome.Healthy)
+                return new HealthCheckOutcome(false, -1, detectedPop, dlOutcome.Reason, dlOutcome.Is5xxError);
+
+            if (!IsPopAllowed(detectedPop, staticBlockedPops, autoBlockedPops, allowedPops, out string dlPopErr))
+                return new HealthCheckOutcome(false, -1, detectedPop, dlPopErr);
+
+            dlDetail = dlOutcome.Reason;
+        }
+
+        // =========================================================================
+        // STAGE 2B: Multi-Probe Real WebSocket 101/503 Check (ONLY on Stage 1 winners!)
+        // =========================================================================
+        if (!string.IsNullOrWhiteSpace(wsCheckPath))
+        {
+            int repeats = Math.Clamp(_options.WsCheckRepeatCount <= 0 ? 3 : _options.WsCheckRepeatCount, 1, 10);
+            int maxFails = Math.Clamp(_options.WsMaxAllowedFailures, 0, repeats - 1);
+            string path = wsCheckPath.StartsWith('/') ? wsCheckPath : "/" + wsCheckPath;
+
+            int okCount = 0;
+            int failCount = 0;
+            bool saw5xx = false;
+            long totalWsMs = 0;
+            string lastFailReason = "";
+
+            for (int i = 1; i <= repeats; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var wsProbe = await RunSingleWsProbeAsync(
+                    ip, port, wsCheckDomain, path, effectiveConnectMs, validateCert, ct);
+
+                if (!string.IsNullOrEmpty(wsProbe.Pop))
+                    detectedPop = wsProbe.Pop;
+
+                if (wsProbe.Is5xxError) saw5xx = true;
+
+                if (!IsPopAllowed(detectedPop, staticBlockedPops, autoBlockedPops, allowedPops, out string wsPopErr))
+                    return new HealthCheckOutcome(false, -1, detectedPop, wsPopErr, saw5xx);
+
+                if (wsProbe.Healthy)
+                {
+                    okCount++;
+                    totalWsMs += wsProbe.LatencyMs;
+                }
+                else
+                {
+                    failCount++;
+                    lastFailReason = wsProbe.Reason;
+                    if (failCount > maxFails)
+                    {
+                        return new HealthCheckOutcome(
+                            false, -1, detectedPop,
+                            $"WS failed ({failCount}/{i}): {lastFailReason}",
+                            Is5xxError: saw5xx);
+                    }
+                }
+            }
+
+            long avgWsMs = okCount > 0 ? totalWsMs / okCount : stage1LatencyMs;
+            if (maxLatencyMs > 0 && avgWsMs > maxLatencyMs)
+            {
+                return new HealthCheckOutcome(
+                    false, -1, detectedPop,
+                    $"High WS latency ({avgWsMs}ms > {maxLatencyMs}ms)");
+            }
+
+            string summary = $"[WS {okCount}/{repeats} 101" + (string.IsNullOrEmpty(dlDetail) ? "]" : $" | {dlDetail}]");
+            return new HealthCheckOutcome(true, avgWsMs, detectedPop, summary);
+        }
+
+        if (maxLatencyMs > 0 && stage1LatencyMs > maxLatencyMs)
+        {
+            return new HealthCheckOutcome(false, -1, detectedPop, $"High latency ({stage1LatencyMs}ms > {maxLatencyMs}ms)");
+        }
+
+        return new HealthCheckOutcome(true, stage1LatencyMs, detectedPop, string.IsNullOrEmpty(dlDetail) ? "" : $"[{dlDetail}]");
+    }
+
+    private static async Task<HealthCheckOutcome> RunSingleWsProbeAsync(
+        string ip,
+        int port,
+        string wsDomain,
+        string wsPath,
+        int timeoutMs,
+        bool validateCert,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            wsCts.CancelAfter(timeoutMs);
+
+            using var wsTcp = new TcpClient();
+            var wsSw = Stopwatch.StartNew();
+            await wsTcp.ConnectAsync(ip, port, wsCts.Token);
+
+            string sniHost = wsDomain.TrimEnd('.');
+            using var wsSsl = validateCert
+                ? new SslStream(wsTcp.GetStream())
+                : new SslStream(wsTcp.GetStream(), false, (_, _, _, _) => true);
+
+            await wsSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = sniHost,
+                EnabledSslProtocols = SslProtocols.None,
+                ApplicationProtocols = [SslApplicationProtocol.Http11]
+            }, wsCts.Token);
+
+            var wsReq =
+                $"GET {wsPath} HTTP/1.1\r\n" +
+                $"Host: {wsDomain}\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Sec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                "User-Agent: Mozilla/5.0\r\n\r\n";
+
+            await wsSsl.WriteAsync(Encoding.ASCII.GetBytes(wsReq), wsCts.Token);
+            await wsSsl.FlushAsync(wsCts.Token);
+
+            var wsBuf = new byte[1024];
+            int wsRead = await wsSsl.ReadAsync(wsBuf, wsCts.Token);
+            wsSw.Stop();
+
+            if (wsRead == 0)
+                return new HealthCheckOutcome(false, -1, "", "EOF / Reset");
+
+            var wsResp = Encoding.ASCII.GetString(wsBuf, 0, wsRead);
+            int code = ParseHttpStatusCode(wsResp);
+            string pop = ParseCfRayPop(wsResp);
+
+            if (code == 101)
+                return new HealthCheckOutcome(true, wsSw.ElapsedMilliseconds, pop, "HTTP 101");
+
+            return new HealthCheckOutcome(
+                false, -1, pop,
+                code > 0 ? $"HTTP {code}" : "Invalid WS response",
+                Is5xxError: code >= 500);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new HealthCheckOutcome(false, -1, "", $"WS timeout ({timeoutMs}ms)");
+        }
+        catch (Exception ex)
+        {
+            return new HealthCheckOutcome(false, -1, "", $"WS {ex.GetType().Name}");
+        }
+    }
+
+    private static async Task<HealthCheckOutcome> RunDownloadCheckAsync(
+        string ip,
+        int port,
+        string dlDomain,
+        int sizeKB,
+        int minSpeedKBps,
+        int connectTimeoutMs,
+        int totalTimeoutMs,
+        bool validateCert,
+        CancellationToken ct)
+    {
+        try
+        {
+            long reqBytes = Math.Max(32, sizeKB) * 1024L;
+            using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            totalCts.CancelAfter(totalTimeoutMs);
+
+            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
+            connCts.CancelAfter(connectTimeoutMs);
+
+            using var tcp = new TcpClient { ReceiveBufferSize = 65536 };
+            await tcp.ConnectAsync(ip, port, connCts.Token);
+
+            string host = string.IsNullOrWhiteSpace(dlDomain) ? "speed.cloudflare.com" : dlDomain.Trim();
+            using var ssl = validateCert
+                ? new SslStream(tcp.GetStream())
+                : new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = host.TrimEnd('.'),
+                EnabledSslProtocols = SslProtocols.None,
+                ApplicationProtocols = [SslApplicationProtocol.Http11]
+            }, connCts.Token);
+
+            string req =
+                $"GET /__down?bytes={reqBytes} HTTP/1.1\r\n" +
+                $"Host: {host}\r\n" +
+                "Connection: close\r\n\r\n";
+
+            var sw = Stopwatch.StartNew();
+            await ssl.WriteAsync(Encoding.ASCII.GetBytes(req), totalCts.Token);
+            await ssl.FlushAsync(totalCts.Token);
+
+            var buf = new byte[16384];
+            bool headersParsed = false;
+            var headerAcc = new StringBuilder();
+            long bodyRead = 0;
+            string pop = "";
+
+            while (true)
+            {
+                int n = await ssl.ReadAsync(buf, totalCts.Token);
+                if (n == 0) break;
+
+                if (!headersParsed)
+                {
+                    headerAcc.Append(Encoding.ASCII.GetString(buf, 0, n));
+                    string all = headerAcc.ToString();
+                    int sep = all.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (sep >= 0)
+                    {
+                        headersParsed = true;
+                        string hdrs = all[..sep];
+                        int code = ParseHttpStatusCode(hdrs);
+                        pop = ParseCfRayPop(hdrs);
+                        if (code != 200)
+                            return new HealthCheckOutcome(false, -1, pop, $"DL HTTP {code}", Is5xxError: code >= 500);
+                        bodyRead += Math.Max(0, all.Length - (sep + 4));
+                    }
+                }
+                else
+                {
+                    bodyRead += n;
+                }
+
+                if (bodyRead >= reqBytes) break;
+            }
+
+            sw.Stop();
+            double speedKBps = (bodyRead / 1024.0) / Math.Max(0.01, sw.ElapsedMilliseconds / 1000.0);
+            if (bodyRead < reqBytes / 2)
+                return new HealthCheckOutcome(false, -1, pop, $"DL incomplete ({bodyRead / 1024}KB/{sizeKB}KB)");
+            if (minSpeedKBps > 0 && speedKBps < minSpeedKBps)
+                return new HealthCheckOutcome(false, -1, pop, $"DL throttled ({speedKBps:F0} KB/s < {minSpeedKBps} KB/s)");
+
+            return new HealthCheckOutcome(true, sw.ElapsedMilliseconds, pop, $"DL {speedKBps:F0} KB/s");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new HealthCheckOutcome(false, -1, "", $"DL timeout ({totalTimeoutMs}ms)");
+        }
+        catch (Exception ex)
+        {
+            return new HealthCheckOutcome(false, -1, "", $"DL {ex.GetType().Name}");
+        }
+    }
+
+    private static bool IsPopAllowed(
+        string pop,
+        HashSet<string> staticBlockedPops,
+        ConcurrentDictionary<string, byte> autoBlockedPops,
+        HashSet<string> allowedPops,
+        out string error)
+    {
+        error = "";
+        if (string.IsNullOrEmpty(pop)) return true;
+        if (staticBlockedPops.Count > 0 && staticBlockedPops.Contains(pop))
+        {
+            error = $"Blocked PoP ({pop})";
+            return false;
+        }
+        if (autoBlockedPops.ContainsKey(pop))
+        {
+            error = $"Auto-quarantined PoP ({pop} 5xx outage)";
+            return false;
+        }
+        if (allowedPops.Count > 0 && !allowedPops.Contains(pop))
+        {
+            error = $"PoP {pop} not in AllowedPops";
+            return false;
+        }
+        return true;
+    }
+
+    private static string GetSubnet24(string ip)
+    {
+        int lastDot = ip.LastIndexOf('.');
+        return lastDot > 0 ? ip[..lastDot] : ip;
+    }
+
+    private static string NormalizeFailReason(string reason, string pop)
+    {
+        if (reason.StartsWith("Stage1 timeout", StringComparison.Ordinal)) return "Timeout";
+        if (reason.StartsWith("Stage1 upload EOF", StringComparison.Ordinal)) return "DPI Upload EOF";
+        if (reason.StartsWith("WS failed", StringComparison.Ordinal))
+        {
+            int colon = reason.IndexOf(':');
+            string detail = colon > 0 ? reason[(colon + 1)..].Trim() : "WS fail";
+            return string.IsNullOrEmpty(pop) ? $"WS {detail}" : $"WS {detail} ({pop})";
+        }
+        if (reason.StartsWith("High WS latency", StringComparison.Ordinal) || reason.StartsWith("High latency", StringComparison.Ordinal))
+            return "High Latency";
+        return string.IsNullOrEmpty(pop) ? reason : $"{reason} ({pop})";
+    }
+
+    private static int ParseHttpStatusCode(string responseText)
+    {
+        if (!responseText.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase)) return 0;
+        int eol = responseText.IndexOf('\n');
+        string firstLine = eol > 0 ? responseText[..eol].Trim() : responseText.Trim();
+        var parts = firstLine.Split(' ');
+        return parts.Length >= 2 && int.TryParse(parts[1], out int code) ? code : 0;
+    }
+
+    private static string ParseCfRayPop(string responseText)
+    {
+        foreach (var rawLine in responseText.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) break;
+            if (line.StartsWith("cf-ray:", StringComparison.OrdinalIgnoreCase))
+            {
+                string val = line["cf-ray:".Length..].Trim();
+                int dash = val.LastIndexOf('-');
+                if (dash > 0 && dash + 1 < val.Length)
+                    return val[(dash + 1)..].Trim().ToUpperInvariant();
+            }
+        }
+        return "";
     }
 
     private void SetupFileWatcher(string domain, string fullPath)

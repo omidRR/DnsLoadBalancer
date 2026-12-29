@@ -16,6 +16,7 @@ public sealed class ServerIpInfo
     public int OriginalIndex { get; init; }
     public bool IsHealthy { get; set; }
     public long LatencyMs { get; set; } = long.MaxValue;
+    public string Pop { get; set; } = "";
     public int ConsecutiveFailures { get; set; }
     public DateTime LastCheckUtc { get; set; }
 }
@@ -33,15 +34,22 @@ public sealed class DomainPool
     public string Domain { get; }
     public string IpFilePath { get; }
     public string? TlsCheckDomainOverride { get; }
+    public string? WsCheckDomainOverride { get; }
     public string? WsCheckPathOverride { get; }
     public int HealthyCount => _healthyIps.Count;
     public int TotalCount { get { lock (_lock) return _allIps.Count; } }
 
-    public DomainPool(string domain, string ipFilePath, string? tlsCheckDomainOverride = null, string? wsCheckPathOverride = null)
+    public DomainPool(
+        string domain,
+        string ipFilePath,
+        string? tlsCheckDomainOverride = null,
+        string? wsCheckPathOverride = null,
+        string? wsCheckDomainOverride = null)
     {
         Domain = domain;
         IpFilePath = ipFilePath;
         TlsCheckDomainOverride = tlsCheckDomainOverride;
+        WsCheckDomainOverride = wsCheckDomainOverride;
         WsCheckPathOverride = wsCheckPathOverride;
     }
 
@@ -164,8 +172,8 @@ public sealed class DomainPool
         }
     }
 
-    /// <summary>Updates health status and latency for a specific IP.</summary>
-    public void UpdateHealth(string ip, bool healthy, long latencyMs)
+    /// <summary>Updates health status, latency, and detected PoP for a specific IP.</summary>
+    public void UpdateHealth(string ip, bool healthy, long latencyMs, string pop = "")
     {
         try
         {
@@ -176,6 +184,7 @@ public sealed class DomainPool
 
                 info.IsHealthy = healthy;
                 info.LastCheckUtc = DateTime.UtcNow;
+                if (!string.IsNullOrEmpty(pop)) info.Pop = pop;
 
                 if (healthy)
                 {
@@ -192,8 +201,13 @@ public sealed class DomainPool
         catch { /* Silently ignore update failures */ }
     }
 
+    private long _queriesSinceLastSummary;
+
+    public long TakeQueryCount() => Interlocked.Exchange(ref _queriesSinceLastSummary, 0);
+    public void IncrementQueryCount() => Interlocked.Increment(ref _queriesSinceLastSummary);
+
     /// <summary>Rebuilds the healthy IP list based on the selected routing mode.</summary>
-    public void RefreshHealthyList(ILogger logger, string routingMode)
+    public void RefreshHealthyList(ILogger logger, string routingMode, bool logSummary = true)
     {
         try
         {
@@ -213,13 +227,17 @@ public sealed class DomainPool
             }
 
             _healthyIps = snapshot;
-            logger.LogInformation("[{Domain}] Healthy pool: {Count}/{Total} IPs",
-                Domain, snapshot.Count, TotalCount);
-
-            if (snapshot.Count > 0)
+            if (logSummary)
             {
-                var topIps = snapshot.Take(3).Select(x => x.IpString).ToList();
-                logger.LogInformation("[{Domain}] Top IPs in queue: {Ips}", Domain, string.Join(", ", topIps));
+                logger.LogInformation("[{Domain}] Healthy pool: {Count}/{Total} IPs",
+                    Domain, snapshot.Count, TotalCount);
+
+                if (snapshot.Count > 0)
+                {
+                    var topIps = snapshot.Take(3).Select(x =>
+                        string.IsNullOrEmpty(x.Pop) ? $"{x.IpString} ({x.LatencyMs}ms)" : $"{x.IpString} ({x.Pop}/{x.LatencyMs}ms)").ToList();
+                    logger.LogInformation("[{Domain}] Top IPs in queue: {Ips}", Domain, string.Join(", ", topIps));
+                }
             }
         }
         catch (Exception ex)
@@ -227,6 +245,8 @@ public sealed class DomainPool
             logger.LogError(ex, "[{Domain}] Failed to refresh healthy list", Domain);
         }
     }
+
+    public IReadOnlyList<ServerIpInfo> GetHealthySnapshot() => _healthyIps;
 
     /// <summary>Returns the best N healthy IPs based on strategy.</summary>
     public List<IPAddress> GetBestIps(int count, string routingMode)
@@ -275,11 +295,16 @@ public sealed class IpPoolManager
     }
 
     /// <summary>Registers a new domain pool and loads its IP list.</summary>
-    public DomainPool AddDomain(string domain, string ipFilePath, string? tlsCheckDomainOverride = null, string? wsCheckPathOverride = null)
+    public DomainPool AddDomain(
+        string domain,
+        string ipFilePath,
+        string? tlsCheckDomainOverride = null,
+        string? wsCheckPathOverride = null,
+        string? wsCheckDomainOverride = null)
     {
         try
         {
-            var pool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride);
+            var pool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride, wsCheckDomainOverride);
             pool.LoadFromFile(_logger);
             _pools[domain] = pool;
             _logger.LogInformation("Domain pool registered: {Domain} ({Count} IPs)", domain, pool.TotalCount);
@@ -288,7 +313,7 @@ public sealed class IpPoolManager
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to add domain pool: {Domain}", domain);
-            var emptyPool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride);
+            var emptyPool = new DomainPool(domain, ipFilePath, tlsCheckDomainOverride, wsCheckPathOverride, wsCheckDomainOverride);
             _pools[domain] = emptyPool;
             return emptyPool;
         }

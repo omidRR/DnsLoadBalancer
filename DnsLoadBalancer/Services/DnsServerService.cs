@@ -217,15 +217,19 @@ public sealed class DnsServerService : BackgroundService
 
             if (pool is not null && query.Type == 1) // Type A
             {
+                pool.IncrementQueryCount();
                 var ips = pool.GetBestIps(_options.MaxAnswerCount, _options.RoutingMode);
                 if (ips.Count > 0)
                 {
-                    _logger.LogInformation("🎯 [DNS Query] User IP: {Client} requested '{Domain}' -> Assigned: {Addresses}",
-                        clientAddress, pool.Domain, string.Join(", ", ips));
+                    if (_options.LogDnsQueries)
+                    {
+                        _logger.LogInformation("[DNS] {Client} -> {Domain} => {Addresses}",
+                            clientAddress, pool.Domain, string.Join(", ", ips));
+                    }
                     return DnsPacketHandler.BuildAResponse(query, ips, _options.ResponseTtlSeconds);
                 }
 
-                _logger.LogWarning("  -> {Client} < [{Domain}] No healthy IPs available!",
+                _logger.LogWarning("[DNS] {Client} -> {Domain} => NO HEALTHY IPs!",
                     clientAddress, pool.Domain);
             }
             else
