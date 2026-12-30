@@ -154,6 +154,7 @@ public sealed class TlsHealthCheckService : BackgroundService
                     var failReasons = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
                     var passedInCycle = new ConcurrentDictionary<string, (string Pop, string Subnet, long LatencyMs)>(StringComparer.Ordinal);
                     var evictedActive = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+                    int warmStartLogged = 0;
 
                     int activeTarget = Math.Max(1, _options.MaxAnswerCount);
                     var previousHealthySnap = pool.GetHealthySnapshot();
@@ -247,9 +248,17 @@ public sealed class TlsHealthCheckService : BackgroundService
                                         pool.Domain, ipString, outcome.LatencyMs, popTag, outcome.Reason);
                                 }
 
-                                if (pool.HealthyCount == 0 && nowHealthy >= Math.Min(activeTarget, Math.Max(1, targetCount)))
+                                // Instant warm-start: publish immediately starting from the very 1st healthy IP
+                                // (and progressively up to activeTarget), then replace with the full ranked set at cycle end.
+                                if (prevActiveIps.Count == 0 && pool.HealthyCount < activeTarget)
                                 {
                                     pool.RefreshHealthyList(_logger, _options.RoutingMode, logSummary: false);
+                                    if (pool.HealthyCount > 0 && Interlocked.CompareExchange(ref warmStartLogged, 1, 0) == 0)
+                                    {
+                                        string popTag = string.IsNullOrEmpty(outcome.Pop) ? $"{outcome.LatencyMs}ms" : $"{outcome.Pop}/{outcome.LatencyMs}ms";
+                                        _logger.LogInformation("  [WarmStart] [{Domain}] Serving immediately with {Ip} ({PopTag}) while scanning full pool...",
+                                            pool.Domain, ipString, popTag);
+                                    }
                                 }
                             }
                             else
@@ -396,6 +405,15 @@ public sealed class TlsHealthCheckService : BackgroundService
                             .Distinct(StringComparer.Ordinal)
                             .Where(ip => passedInCycle.ContainsKey(ip) && !prevActiveSet.Contains(ip) && !prevStandbySet.Contains(ip))
                             .ToList();
+
+                        // On cold start, pick the best ranked IPs to replace the temporary warm-start IP(s)
+                        if (prevActiveIps.Count == 0 && newList.Count > 1)
+                        {
+                            var idxMap = allPoolIps.ToDictionary(x => x.IpString, x => x.OriginalIndex, StringComparer.Ordinal);
+                            newList = _options.RoutingMode.Equals("Sequential", StringComparison.OrdinalIgnoreCase)
+                                ? newList.OrderBy(ip => idxMap.GetValueOrDefault(ip, int.MaxValue)).ToList()
+                                : newList.OrderBy(ip => passedInCycle[ip].LatencyMs).ToList();
+                        }
 
                         var orderedFinal = keptActive.Concat(verifiedStandby).Concat(newList).ToList();
                         pool.CommitStickyHealthyList(_logger, orderedFinal, _options.RoutingMode, activeTarget);
